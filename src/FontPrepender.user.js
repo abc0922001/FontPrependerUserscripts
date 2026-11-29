@@ -69,6 +69,13 @@
 
   // CSS 保留系統關鍵字
   const CSS_SYSTEM_KEYWORDS_REGEX = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+  // CSS font 簡寫系統字型與全域關鍵字（不可改寫）
+  const FONT_SHORTHAND_SYSTEM_KEYWORDS_REGEX = /^(?:caption|icon|menu|message-box|small-caption|status-bar|inherit|initial|unset|revert|revert-layer)$/i;
+  const FONT_PRE_SIZE_KEYWORD_REGEX = /^(?:normal|italic|oblique|small-caps|bold|bolder|lighter|ultra-condensed|extra-condensed|condensed|semi-condensed|semi-expanded|expanded|extra-expanded|ultra-expanded)$/i;
+  const FONT_WEIGHT_NUM_REGEX = /^\d+(?:\.\d+)?$/;
+  const FONT_ANGLE_REGEX = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|rad|grad|turn)$/i;
+  const FONT_SIZE_TOKEN_REGEX = /^(?:xx-small|x-small|small|medium|large|x-large|xx-large|xxx-large|smaller|larger|\+?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ex|ch|lh|rlh|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|pt|pc|in|cm|mm|q|cap|ic)|(?:calc|clamp|min|max|var)\([\s\S]*\))$/i;
+  const SHEET_TEXT_FONT_TRIGGER_REGEX = /(?:^|[^\w-])font(?:-family)?\s*:|--[\w-]*(?:font|family)[\w-]*\s*:/i;
 
   // CSS 字型自訂變數特徵（涵蓋 --font-sans 前綴、--code-font 後綴與 --body-font-family 中綴命名）
   const CSS_VAR_FONT_REGEX = /^--.*(?:font|family)/i;
@@ -469,18 +476,117 @@
   }
 
   /**
+   * 解析 CSS font 簡寫值，切出 <font-size>[/<line-height>] 前綴與後方 <font-family> 區段
+   * 若為系統關鍵字（caption/icon/menu/message-box/small-caption/status-bar）、全域關鍵字或非可改寫語法，回傳 null
+   * @param {string} rawVal font 簡寫原始值（不含 !important）
+   * @returns {{ prefix: string, family: string } | null}
+   */
+  function splitFontShorthand(rawVal) {
+    if (!rawVal || typeof rawVal !== 'string') return null;
+    const len = rawVal.length;
+    let i = 0;
+    while (i < len && rawVal.charCodeAt(i) <= 32) i++;
+    if (i >= len) return null;
+    const trimmed = i === 0 && rawVal.charCodeAt(len - 1) > 32 ? rawVal : rawVal.trim();
+    if (!trimmed || FONT_SHORTHAND_SYSTEM_KEYWORDS_REGEX.test(trimmed)) {
+      return null;
+    }
+
+    const readToken = (start, stopAtSlash) => {
+      let p = start;
+      let depth = 0;
+      while (p < len) {
+        const c = rawVal.charCodeAt(p);
+        if (c === 40) depth++;
+        else if (c === 41 && depth > 0) depth--;
+        else if (depth === 0 && (c <= 32 || (stopAtSlash && c === 47))) break;
+        p++;
+      }
+      return p;
+    };
+
+    while (i < len) {
+      while (i < len && rawVal.charCodeAt(i) <= 32) i++;
+      if (i >= len) return null;
+      const tokEnd = readToken(i, true);
+      if (tokEnd === i) return null;
+      const tok = rawVal.slice(i, tokEnd);
+
+      let afterTok = tokEnd;
+      while (afterTok < len && rawVal.charCodeAt(afterTok) <= 32) afterTok++;
+      const hasSlash = afterTok < len && rawVal.charCodeAt(afterTok) === 47;
+
+      if (!hasSlash && FONT_PRE_SIZE_KEYWORD_REGEX.test(tok)) {
+        i = afterTok;
+        if (tok.length === 7 && (tok === 'oblique' || tok.toLowerCase() === 'oblique')) {
+          const angleEnd = readToken(i, false);
+          if (angleEnd > i && FONT_ANGLE_REGEX.test(rawVal.slice(i, angleEnd))) {
+            i = angleEnd;
+          }
+        }
+        continue;
+      }
+
+      if (!hasSlash && FONT_WEIGHT_NUM_REGEX.test(tok)) {
+        i = afterTok;
+        continue;
+      }
+
+      if (FONT_SIZE_TOKEN_REGEX.test(tok) || (hasSlash && FONT_WEIGHT_NUM_REGEX.test(tok))) {
+        let p = afterTok;
+        if (hasSlash) {
+          p = afterTok + 1;
+          while (p < len && rawVal.charCodeAt(p) <= 32) p++;
+          p = readToken(p, false);
+          while (p < len && rawVal.charCodeAt(p) <= 32) p++;
+        }
+        if (p >= len) return null;
+        const family = rawVal.slice(p).trim();
+        if (!family) return null;
+        return { prefix: rawVal.slice(0, p), family };
+      }
+
+      return null;
+    }
+
+    return null;
+  }
+
+  /**
+   * 改寫 CSS font 簡寫值中之字型家族區段（保留前置樣式、字級與行高）
+   * @param {string} rawVal 原始 font 簡寫值
+   * @param {string} [selector=''] 選擇器上下文
+   * @returns {string|null} 改寫後簡寫值，無變動或不可改寫時回傳 null
+   */
+  function rewriteFontShorthand(rawVal, selector = '') {
+    const parts = splitFontShorthand(rawVal);
+    if (!parts) return null;
+    const prepended = prependFontFamily(parts.family, selector);
+    if (!prepended || prepended === parts.family) return null;
+    return parts.prefix + prepended;
+  }
+
+  /**
    * 共用單趟 CSS 字型掃描器：以原生 indexOf 跳躍字串、註解與大括號結構
+   * 同時支援 font-family、font 簡寫與字型 CSS 自訂變數
    * @param {string} cssText 原始 CSS 文字
-   * @param {boolean} extractOnly true 僅萃取最小字型/變數覆寫規則；false 就地改寫 font-family 宣告並保留全文
+   * @param {boolean} extractOnly true 僅萃取最小字型/變數覆寫規則；false 就地改寫宣告並保留全文
    * @returns {string} 處理後的 CSS 文字
    */
   function transformCssFonts(cssText, extractOnly) {
     if (!cssText || typeof cssText !== 'string') return extractOnly ? '' : cssText;
-    const hasLower = cssText.indexOf('font-family') !== -1;
-    const searchStr = hasLower ? cssText : (/font-family/i.test(cssText) ? cssText.toLowerCase() : '');
-    const varRegex = extractOnly && cssText.indexOf('--') !== -1 ? /--[\w-]*(?:font|family)[\w-]*(?=\s*:)/gi : null;
+    const hasLowerFont = cssText.indexOf('font') !== -1;
+    let searchStr = '';
+    if (hasLowerFont) {
+      searchStr = /(?:^|[\s{;])(?:F[oO][nN][tT]|fO[nN][tT]|foN[tT]|fonT)(?:\s*:|-[fF][aA][mM][iI][lL][yY]\s*:)/.test(cssText)
+        ? cssText.toLowerCase()
+        : cssText;
+    } else if (/font/i.test(cssText)) {
+      searchStr = cssText.toLowerCase();
+    }
+    const varRegex = cssText.indexOf('--') !== -1 ? /--[\w-]*(?:font|family)[\w-]*(?=\s*:)/gi : null;
     let varMatch = varRegex ? varRegex.exec(cssText) : null;
-    let fontIdx = searchStr ? searchStr.indexOf('font-family', 0) : -1;
+    let fontIdx = searchStr ? searchStr.indexOf('font', 0) : -1;
     if (fontIdx === -1 && varMatch === null) return extractOnly ? '' : cssText;
 
     const len = cssText.length;
@@ -586,7 +692,7 @@
       let bangIdx = -1;
       while (endIdx < len) {
         const c = cssText.charCodeAt(endIdx);
-        if (c === 59 || c === 125) break;
+        if (c === 59 || c === 125 || c === 123) break;
         if (c === 34 || c === 39) {
           endIdx++;
           while (endIdx < len) {
@@ -616,11 +722,36 @@
           valEnd = endIdx;
         }
       }
+      if (endIdx < len && cssText.charCodeAt(endIdx) === 123) {
+        declValStart = valStart;
+        declValEnd = valStart;
+        declEnd = endIdx;
+        declImportant = false;
+        return;
+      }
       while (valEnd > valStart && cssText.charCodeAt(valEnd - 1) <= 32) valEnd--;
       declValStart = valStart;
       declValEnd = valEnd;
       declEnd = endIdx;
       declImportant = hasImportant;
+    };
+
+    const inspectContext = () => {
+      let selector = '';
+      let shouldSkip = false;
+      for (let k = braceStack.length - 1; k >= 0; k--) {
+        const hdr = getHeader(braceStack[k]);
+        if (!hdr) continue;
+        if (hdr.charCodeAt(0) === 64) {
+          if (skipHeaderRegex.test(hdr)) {
+            shouldSkip = true;
+            break;
+          }
+        } else if (!selector) {
+          selector = hdr;
+        }
+      }
+      return { selector, shouldSkip };
     };
 
     while (fontIdx !== -1 || varMatch !== null) {
@@ -640,24 +771,34 @@
         let p = varIdx + propName.length;
         while (p < len && cssText.charCodeAt(p) <= 32) p++;
         parseDeclValue(p + 1);
-        if (declValEnd > declValStart) {
-          const rawVal = cssText.slice(declValStart, declValEnd);
-          if (!CSS_SYSTEM_KEYWORDS_REGEX.test(rawVal)) {
-            const isMonoVar = /mono|code/i.test(propName) || isMonospace('', rawVal, false);
-            if (!isAlreadyPrepended(rawVal, isMonoVar)) {
-              emitBlock(propName + ':' + (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + rawVal + (declImportant ? '!important;' : ';'));
+        if (declValEnd > declValStart && (braceStack.length > 0 || !extractOnly)) {
+          const { shouldSkip } = inspectContext();
+          if (!shouldSkip) {
+            const rawVal = cssText.slice(declValStart, declValEnd);
+            if (!CSS_SYSTEM_KEYWORDS_REGEX.test(rawVal) && !isIconFont(propName, rawVal)) {
+              const isMonoVar = /mono|code/i.test(propName) || isMonospace('', rawVal, false);
+              if (!isAlreadyPrepended(rawVal, isMonoVar)) {
+                const prependedVar = (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + rawVal;
+                if (extractOnly) {
+                  emitBlock(propName + ':' + prependedVar + (declImportant ? '!important;' : ';'));
+                } else {
+                  out += cssText.slice(lastPos, varIdx) + propName + ': ' + prependedVar + (declImportant ? ' !important' : '');
+                  lastPos = declEnd;
+                }
+              }
             }
           }
         }
         if (varRegex.lastIndex < declEnd) varRegex.lastIndex = declEnd;
         varMatch = varRegex.exec(cssText);
+        if (fontIdx !== -1 && fontIdx < declEnd) {
+          fontIdx = searchStr.indexOf('font', declEnd);
+        }
         continue;
       }
 
       const idx = fontIdx;
       const prevCh = idx > 0 ? cssText.charCodeAt(idx - 1) : 0;
-      let p = idx + 11;
-      while (p < len && cssText.charCodeAt(p) <= 32) p++;
       const isValidPropStart =
         prevCh !== 45 &&
         prevCh !== 95 &&
@@ -665,47 +806,76 @@
         !(prevCh >= 65 && prevCh <= 90) &&
         !(prevCh >= 48 && prevCh <= 57);
 
-      if (!isValidPropStart || p >= len || cssText.charCodeAt(p) !== 58) {
-        fontIdx = searchStr.indexOf('font-family', idx + 11);
+      if (!isValidPropStart) {
+        fontIdx = searchStr.indexOf('font', idx + 4);
+        continue;
+      }
+
+      const afterCh = idx + 4 < len ? searchStr.charCodeAt(idx + 4) : 0;
+      let isShorthand = false;
+      let p = 0;
+      if (afterCh === 45) {
+        if (!searchStr.startsWith('family', idx + 5)) {
+          fontIdx = searchStr.indexOf('font', idx + 4);
+          continue;
+        }
+        p = idx + 11;
+      } else if (afterCh === 58 || afterCh <= 32) {
+        isShorthand = true;
+        p = idx + 4;
+      } else {
+        fontIdx = searchStr.indexOf('font', idx + 4);
+        continue;
+      }
+
+      while (p < len && cssText.charCodeAt(p) <= 32) p++;
+      if (p >= len || cssText.charCodeAt(p) !== 58) {
+        fontIdx = searchStr.indexOf('font', p);
         continue;
       }
 
       advanceTo(idx);
       if (cursor > idx) {
-        fontIdx = searchStr.indexOf('font-family', cursor);
+        fontIdx = searchStr.indexOf('font', cursor);
         continue;
       }
 
       parseDeclValue(p + 1);
       if (declValEnd > declValStart && (braceStack.length > 0 || !extractOnly)) {
-        let selector = '';
-        let shouldSkip = false;
-        for (let k = braceStack.length - 1; k >= 0; k--) {
-          const hdr = getHeader(braceStack[k]);
-          if (!hdr) continue;
-          if (hdr.charCodeAt(0) === 64) {
-            if (skipHeaderRegex.test(hdr)) {
-              shouldSkip = true;
-              break;
-            }
-          } else if (!selector) {
-            selector = hdr;
-          }
-        }
+        const { selector, shouldSkip } = inspectContext();
         if (!shouldSkip) {
-          const fontVal = cssText.slice(declValStart, declValEnd);
-          const prepended = prependFontFamily(fontVal, selector);
-          if (prepended && prepended !== fontVal) {
-            if (extractOnly) {
-              emitBlock('font-family:' + prepended + (declImportant ? '!important;' : ';'));
-            } else {
-              out += cssText.slice(lastPos, idx) + 'font-family: ' + prepended + (declImportant ? ' !important' : '');
-              lastPos = declEnd;
+          const rawVal = cssText.slice(declValStart, declValEnd);
+          if (!isShorthand) {
+            const prepended = prependFontFamily(rawVal, selector);
+            if (prepended && prepended !== rawVal) {
+              if (extractOnly) {
+                emitBlock('font-family:' + prepended + (declImportant ? '!important;' : ';'));
+              } else {
+                out += cssText.slice(lastPos, idx) + 'font-family: ' + prepended + (declImportant ? ' !important' : '');
+                lastPos = declEnd;
+              }
+            }
+          } else {
+            const parts = splitFontShorthand(rawVal);
+            if (parts) {
+              const prepended = prependFontFamily(parts.family, selector);
+              if (prepended && prepended !== parts.family) {
+                if (extractOnly) {
+                  emitBlock('font-family:' + prepended + (declImportant ? '!important;' : ';'));
+                } else {
+                  out += cssText.slice(lastPos, idx) + 'font: ' + parts.prefix + prepended + (declImportant ? ' !important' : '');
+                  lastPos = declEnd;
+                }
+              }
             }
           }
         }
       }
-      fontIdx = searchStr.indexOf('font-family', declEnd);
+      fontIdx = searchStr.indexOf('font', declEnd);
+      if (varMatch !== null && varMatch.index < declEnd) {
+        varRegex.lastIndex = declEnd;
+        varMatch = varRegex.exec(cssText);
+      }
     }
 
     if (extractOnly) return out;
@@ -993,7 +1163,7 @@
             return res.text();
           })
           .then((cssText) => {
-            if (!cssText || (cssText.indexOf('font-family') === -1 && cssText.indexOf('--') === -1 && !/font-family/i.test(cssText))) return;
+            if (!cssText || (cssText.indexOf('font') === -1 && cssText.indexOf('--') === -1 && !/font/i.test(cssText))) return;
             const rewritten = extractFontOverrideCss(cssText);
             if (rewritten) {
               const style = document.createElement('style');
@@ -1255,7 +1425,7 @@
   }
 
   /**
-   * 以單次字串屬性讀取快速預篩元素之行內 style 是否可能含有 font 宣告
+   * 以單次字串屬性讀取快速預篩元素之行內 style 是否可能含有 font / family 宣告或字型變數
    * 避免對 transform / opacity / vertical-align 等無關行內樣式觸發 CSSStyleDeclaration 與 WeakMap 開銷
    * @param {Element|HTMLElement} el 目標 DOM 元素
    * @returns {boolean} 是否可能含有字型屬性
@@ -1265,14 +1435,14 @@
     if (typeof el.getAttribute === 'function') {
       const raw = el.getAttribute('style');
       if (!raw) return false;
-      return raw.indexOf('font') !== -1 || /font/i.test(raw);
+      return raw.indexOf('font') !== -1 || raw.indexOf('family') !== -1 || /font|family/i.test(raw);
     }
     return typeof el.hasAttribute !== 'function' || el.hasAttribute('style');
   }
 
   /**
-   * 處理單一 DOM 元素的行內樣式 font-family（支援 !important 優先級保留）
-   * 解決 UNIKO's Hardware 等 CMS 文章標題與連結直接嵌入 style="font-family: ... !important;" 的問題
+   * 處理單一 DOM 元素的行內樣式 font-family 與字型 CSS 變數（支援 !important 優先級保留）
+   * 解決 UNIKO's Hardware 等 CMS 文章標題與連結直接嵌入 style="font-family: ... !important;" 或行內 --font-* 變數的問題
    * @param {HTMLElement} el 目標 DOM 元素
    * @returns {boolean} 是否實際寫入並變更了行內樣式
    */
@@ -1284,33 +1454,52 @@
       styleToElementMap.set(style, el);
     }
 
+    let mutated = false;
     const rawInlineFont = style.fontFamily;
     const inlineFont = typeof rawInlineFont === 'string' ? rawInlineFont : style.getPropertyValue('font-family');
-    if (!inlineFont) {
-      return false;
-    }
-
-    // O(1) 首字元快速前綴檢測：若已前置則立即退出，免除選擇器特徵提取與重複前置運算
-    if (isAlreadyPrepended(inlineFont, false) || isAlreadyPrepended(inlineFont, true)) {
-      return false;
-    }
-
-    const selectorHint = getElementSelectorHint(el);
-    const newFont = prependFontFamily(inlineFont, selectorHint);
-    if (newFont !== inlineFont) {
-      const priority = style.getPropertyPriority('font-family');
-      if (isInternalStyleWrite) {
-        style.setProperty('font-family', newFont, priority);
-      } else {
-        setStylePropertyInternal(style, 'font-family', newFont, priority);
+    if (inlineFont && !isAlreadyPrepended(inlineFont, false) && !isAlreadyPrepended(inlineFont, true)) {
+      const selectorHint = getElementSelectorHint(el);
+      const newFont = prependFontFamily(inlineFont, selectorHint);
+      if (newFont !== inlineFont) {
+        const priority = style.getPropertyPriority('font-family');
+        if (isInternalStyleWrite) {
+          style.setProperty('font-family', newFont, priority);
+        } else {
+          setStylePropertyInternal(style, 'font-family', newFont, priority);
+        }
+        mutated = true;
       }
-      return true;
     }
-    return false;
+
+    const rawStyleAttr = typeof el.getAttribute === 'function' ? el.getAttribute('style') : (typeof style.cssText === 'string' ? style.cssText : null);
+    if (rawStyleAttr && rawStyleAttr.indexOf('--') !== -1) {
+      const propLen = style.length;
+      for (let i = 0; i < propLen; i++) {
+        const propName = style[i];
+        if (!propName || propName.charCodeAt(0) !== 45 || propName.charCodeAt(1) !== 45) continue;
+        if (!isFontFamilyVarDecl(propName)) continue;
+        const varVal = style.getPropertyValue(propName);
+        if (!varVal) continue;
+        const trimmed = varVal.trim();
+        if (!trimmed || CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed) || isIconFont(propName, trimmed)) continue;
+        const isMonoVar = /mono|code/i.test(propName) || isMonospace('', trimmed, false);
+        if (isAlreadyPrepended(trimmed, isMonoVar)) continue;
+        const newVarVal = (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
+        const priority = style.getPropertyPriority(propName);
+        if (isInternalStyleWrite) {
+          style.setProperty(propName, newVarVal, priority);
+        } else {
+          setStylePropertyInternal(style, propName, newVarVal, priority);
+        }
+        mutated = true;
+      }
+    }
+
+    return mutated;
   }
 
   /**
-   * 掃描並改寫目標根節點或局部子樹內帶有行內 font-family 樣式之元素
+   * 掃描並改寫目標根節點或局部子樹內帶有行內字型樣式或字型變數之元素
    * 對無子元素之葉節點以 firstElementChild O(1) 短路，避免無謂的 querySelectorAll 呼叫
    * @param {Document|Element|ShadowRoot} root 根節點或局部元素
    */
@@ -1319,12 +1508,7 @@
     if (root.nodeType === 1 && (isTranslationNode(root) || PRUNE_TAG_REGEX.test(root.tagName))) return;
 
     if (root.nodeType === 1) {
-      if (
-        (typeof root.hasAttribute !== 'function' || root.hasAttribute('style')) &&
-        root.style &&
-        typeof root.style.getPropertyValue === 'function' &&
-        root.style.getPropertyValue('font-family')
-      ) {
+      if (hasFontInStyleAttr(root)) {
         patchElementInlineStyle(root);
       }
       // 葉節點 O(1) 短路：無任何子元素時直接返回
@@ -1338,7 +1522,7 @@
     if (typeof root.querySelectorAll !== 'function') return;
 
     try {
-      const inlineElements = root.querySelectorAll('[style*="font-family" i]');
+      const inlineElements = root.querySelectorAll('[style*="font" i], [style*="family" i]');
       const len = inlineElements.length;
       for (let i = 0; i < len; i++) {
         patchElementInlineStyle(inlineElements[i]);
@@ -1732,10 +1916,25 @@
         const origSetProperty = CSSStyleDeclaration.prototype.setProperty;
         if (!origSetProperty._fpHooked) {
           const hookedSetProperty = function(prop, val, priority) {
-            if (!isInternalStyleWrite && prop === 'font-family' && typeof val === 'string' && val) {
-              const selectorContext = getStyleContextSelector(this);
-              const prepended = prependFontFamily(val, selectorContext);
-              if (prepended) val = prepended;
+            if (!isInternalStyleWrite && typeof prop === 'string' && typeof val === 'string' && val) {
+              const lowerProp = prop.charCodeAt(0) === 70 ? prop.toLowerCase() : prop;
+              if (lowerProp === 'font-family') {
+                const selectorContext = getStyleContextSelector(this);
+                const prepended = prependFontFamily(val, selectorContext);
+                if (prepended) val = prepended;
+              } else if (lowerProp === 'font') {
+                const selectorContext = getStyleContextSelector(this);
+                const rewritten = rewriteFontShorthand(val, selectorContext);
+                if (rewritten) val = rewritten;
+              } else if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45 && isFontFamilyVarDecl(prop)) {
+                const trimmed = val.trim();
+                if (trimmed && !CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed) && !isIconFont(prop, trimmed)) {
+                  const isMonoVar = /mono|code/i.test(prop) || isMonospace('', trimmed, false);
+                  if (!isAlreadyPrepended(trimmed, isMonoVar)) {
+                    val = (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
+                  }
+                }
+              }
             }
             return origSetProperty.call(this, prop, val, priority);
           };
@@ -1798,7 +1997,11 @@
           const origMethod = CSSStyleSheet.prototype[methodName];
           if (typeof origMethod === 'function' && !origMethod._fpHooked) {
             const hookedMethod = function(text, ...rest) {
-              if (typeof text === 'string' && text.includes('font-family')) {
+              if (
+                typeof text === 'string' &&
+                (text.indexOf('font') !== -1 || text.indexOf('--') !== -1 || /font|family/i.test(text)) &&
+                SHEET_TEXT_FONT_TRIGGER_REGEX.test(text)
+              ) {
                 try {
                   text = rewriteCssContent(text);
                 } catch {

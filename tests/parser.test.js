@@ -329,5 +329,46 @@ describe('字型堆疊解析與前置引擎 (Font Stack Parser & Prepender)', ()
       expect(out).not.toContain('Inter');
       expect(out).not.toContain('Courier');
     });
+
+    it('transformCssFonts（extractFontOverrideCss 與 rewriteCssContent）應支援 CSS font 簡寫並排除系統關鍵字與非簡寫屬性', () => {
+      const css = [
+        'body { font: 13px/1.231 arial, helvetica, clean, sans-serif; }',
+        '.hero { font: italic small-caps 700 1.25rem / 1.6 "Open Sans", sans-serif !important; }',
+        '.code-note { font: 14px/1.5 "Fira Code", monospace; }',
+        '.yui-pct { font: 99% arial, helvetica, clean, sans-serif; }',
+        '.sys-menu { font: menu; }',
+        '.sys-cap { font: caption; }',
+        '.sys-icon { font: icon; }',
+        '.sys-inherit { font: inherit; }',
+        '.icon-btn { font: normal normal 400 14px/1 "Font Awesome 6 Free"; }',
+        '.unrelated { font-size: 16px; -webkit-font-smoothing: antialiased; }',
+        'font:hover { color: red; }'
+      ].join('\n');
+
+      // 萃取模式：僅輸出 font-family（保留 !important），不改寫字級與行高
+      const extracted = extractFontOverrideCss(css);
+      expect(extracted).toContain(`body{font-family:${SANS_PREPEND_STR}arial, helvetica, clean, sans-serif;}`);
+      expect(extracted).toContain(`.hero{font-family:${SANS_PREPEND_STR}"Open Sans", sans-serif!important;}`);
+      expect(extracted).toContain(`.code-note{font-family:${MONO_PREPEND_STR}"Fira Code", monospace;}`);
+      expect(extracted).toContain(`.yui-pct{font-family:${SANS_PREPEND_STR}arial, helvetica, clean, sans-serif;}`);
+      expect(extracted).not.toContain('.sys-menu');
+      expect(extracted).not.toContain('.sys-cap');
+      expect(extracted).not.toContain('.sys-icon');
+      expect(extracted).not.toContain('.sys-inherit');
+      expect(extracted).not.toContain('.icon-btn');
+      expect(extracted).not.toContain('.unrelated');
+      expect(extracted).not.toContain('font:hover');
+
+      // 就地改寫模式：保留簡寫中的字級、行高、樣式與無關規則，僅前置字型家族區段
+      const rewritten = rewriteCssContent(css);
+      expect(rewritten).toContain(`body { font: 13px/1.231 ${SANS_PREPEND_STR}arial, helvetica, clean, sans-serif; }`);
+      expect(rewritten).toContain(`.hero { font: italic small-caps 700 1.25rem / 1.6 ${SANS_PREPEND_STR}"Open Sans", sans-serif !important; }`);
+      expect(rewritten).toContain(`.code-note { font: 14px/1.5 ${MONO_PREPEND_STR}"Fira Code", monospace; }`);
+      expect(rewritten).toContain(`.yui-pct { font: 99% ${SANS_PREPEND_STR}arial, helvetica, clean, sans-serif; }`);
+      expect(rewritten).toContain('.sys-menu { font: menu; }');
+      expect(rewritten).toContain('.icon-btn { font: normal normal 400 14px/1 "Font Awesome 6 Free"; }');
+      expect(rewritten).toContain('.unrelated { font-size: 16px; -webkit-font-smoothing: antialiased; }');
+      expect(rewritten).toContain('font:hover { color: red; }');
+    });
   });
 });

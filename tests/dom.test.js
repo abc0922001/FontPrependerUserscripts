@@ -1090,4 +1090,75 @@ describe('DOM / CSSOM 與特例整合測試', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('29. 應支援行內 --font-* 變數掃描、setProperty(font / --font-*) 與 CSSStyleSheet.insertRule/replaceSync 簡寫及大小寫改寫', () => {
+    const capturedRules = [];
+    const capturedReplaced = [];
+    function MockCSSStyleSheet() {}
+    MockCSSStyleSheet.prototype = {
+      insertRule(rule) { capturedRules.push(rule); return 0; },
+      replaceSync(text) { capturedReplaced.push(text); },
+      replace(text) { capturedReplaced.push(text); return Promise.resolve(this); }
+    };
+
+    const { document, exports } = createEnvironment(
+      `<!DOCTYPE html>
+      <html>
+        <head></head>
+        <body>
+          <div id="inline-vars" style="--font-sans: Inter, sans-serif !important; --code-font: Menlo, monospace; --font-size: 16px; --body-family: Georgia, serif;"></div>
+          <div id="inline-short" style="font: 13px/1.231 arial, helvetica, sans-serif;"></div>
+        </body>
+      </html>`,
+      (win, doc) => {
+        Object.defineProperty(doc, 'readyState', { configurable: true, get: () => 'complete' });
+      },
+      { sandbox: { CSSStyleSheet: MockCSSStyleSheet } }
+    );
+
+    // 1. 既有行內 --font-* / --*-family 變數掃描與 !important 保留（忽略 --font-size）
+    const varEl = document.getElementById('inline-vars');
+    expect(varEl.style.getPropertyValue('--font-sans')).toContain('Google Sans');
+    expect(varEl.style.getPropertyPriority('--font-sans')).toBe('important');
+    expect(varEl.style.getPropertyValue('--code-font')).toContain('Intel One Mono');
+    expect(varEl.style.getPropertyValue('--body-family')).toContain('Google Sans');
+    expect(varEl.style.getPropertyValue('--font-size').trim()).toBe('16px');
+
+    // 2. 既有行內 font 簡寫
+    const shortEl = document.getElementById('inline-short');
+    expect(shortEl.style.fontFamily).toContain('Google Sans');
+
+    // 3. 動態 setProperty 攔截 font 簡寫與 --font-* 變數（且排除 font: menu 與 --font-weight）
+    const dyn = document.createElement('div');
+    document.body.appendChild(dyn);
+    dyn.style.setProperty('font', 'bold 14px/1.5 Arial, sans-serif');
+    expect(dyn.style.fontFamily).toContain('Google Sans');
+
+    dyn.style.setProperty('--font-primary', 'Lato, sans-serif', 'important');
+    expect(dyn.style.getPropertyValue('--font-primary')).toContain('Google Sans');
+    expect(dyn.style.getPropertyPriority('--font-primary')).toBe('important');
+
+    dyn.style.setProperty('--font-mono', 'Consolas, monospace');
+    expect(dyn.style.getPropertyValue('--font-mono')).toContain('Intel One Mono');
+
+    dyn.style.setProperty('--font-weight', '700');
+    expect(dyn.style.getPropertyValue('--font-weight').trim()).toBe('700');
+
+    const menuEl = document.createElement('button');
+    menuEl.style.setProperty('font', 'menu');
+    expect(menuEl.style.fontFamily).not.toContain('Google Sans');
+
+    // 4. CSSStyleSheet.insertRule / replaceSync / replace 不分大小寫攔截 font: 簡寫與字型變數
+    capturedRules.length = 0;
+    capturedReplaced.length = 0;
+    const sheet = new MockCSSStyleSheet();
+    sheet.insertRule('.yui { FONT: 13px/1.231 arial, sans-serif; }');
+    sheet.insertRule(':root { --heading-family: Georgia, serif; }');
+    sheet.replaceSync('.upper { FONT-FAMILY: Roboto, sans-serif; }');
+    sheet.replace('.async { font: italic 1rem/1.5 Lato, sans-serif; }');
+    expect(capturedRules[0]).toContain(`font: 13px/1.231 ${exports.SANS_PREPEND_STR}arial, sans-serif`);
+    expect(capturedRules[1]).toContain(`--heading-family: ${exports.SANS_PREPEND_STR}Georgia, serif`);
+    expect(capturedReplaced[0]).toContain(`font-family: ${exports.SANS_PREPEND_STR}Roboto, sans-serif`);
+    expect(capturedReplaced[1]).toContain(`font: italic 1rem/1.5 ${exports.SANS_PREPEND_STR}Lato, sans-serif`);
+  });
 });
