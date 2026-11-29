@@ -1134,6 +1134,12 @@ describe('DOM / CSSOM 與特例整合測試', () => {
     dyn.style.setProperty('font', 'bold 14px/1.5 Arial, sans-serif');
     expect(dyn.style.fontFamily).toContain('Google Sans');
 
+    // 混合大小寫（小寫開頭）屬性名稱亦應正確攔截
+    const mixedCaseEl = document.createElement('div');
+    document.body.appendChild(mixedCaseEl);
+    mixedCaseEl.style.setProperty('font-Family', 'Verdana, sans-serif');
+    expect(mixedCaseEl.style.fontFamily).toContain('Google Sans');
+
     dyn.style.setProperty('--font-primary', 'Lato, sans-serif', 'important');
     expect(dyn.style.getPropertyValue('--font-primary')).toContain('Google Sans');
     expect(dyn.style.getPropertyPriority('--font-primary')).toBe('important');
