@@ -634,12 +634,11 @@ console.log('====================================================\n');
     ruleIdx++;
   }
   const css500KB = chunks.join('');
-  const cdnBaseUrl = 'https://static0.xdaimages.com/assets/build/main.css';
 
   // 預熱
-  fp.rewriteCssContent(css500KB.slice(0, 60000), cdnBaseUrl);
+  fp.extractFontOverrideCss(css500KB.slice(0, 60000));
   const r3a = measureMedian(() => {
-    fp.rewriteCssContent(css500KB, cdnBaseUrl);
+    fp.extractFontOverrideCss(css500KB);
   }, { runs: 5 });
 
   // R3-B：5,000 次高頻 insertRule (模擬 X.com React Native for Web)
@@ -719,7 +718,7 @@ console.log('====================================================\n');
   };
 
   console.log('[R3] 500KB 外部 CDN CSS 改寫與高頻 insertRule 壓測：');
-  console.log(`  - R3-A 500KB (${(Buffer.byteLength(css500KB, 'utf8') / 1024).toFixed(1)} KB) rewriteCssContent：${fmtStat(r3a)}`);
+  console.log(`  - R3-A 500KB (${(Buffer.byteLength(css500KB, 'utf8') / 1024).toFixed(1)} KB) extractFontOverrideCss：${fmtStat(r3a)}`);
   console.log(`  - R3-B1 5,000 次 insertRule (Stub Unhooked vs Hooked)：${r3bStubUnhooked.median.toFixed(3)} ms vs ${r3bStubHooked.median.toFixed(3)} ms (Δ=${(r3bStubHooked.median - r3bStubUnhooked.median).toFixed(3)} ms)`);
   console.log(`  - R3-B2 5,000 次 insertRule (JSDOM Unhooked vs Hooked)：${r3bJsdomUnhooked.median.toFixed(3)} ms vs ${r3bJsdomHooked.median.toFixed(3)} ms (Δ=${(r3bJsdomHooked.median - r3bJsdomUnhooked.median).toFixed(3)} ms)\n`);
 }

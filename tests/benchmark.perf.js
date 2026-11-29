@@ -115,8 +115,7 @@ for (let i = 0; i < 300; i++) {
 }
 for (let i = 0; i < 150; i++) {
   rewriteCssContent(
-    '@font-face { font-family: "Warmup"; src: url("../fonts/warmup.woff2"); } .warmup { font-family: Arial, sans-serif !important; }',
-    'https://cdn.example.com/assets/css/app.css'
+    '@font-face { font-family: "Warmup"; src: url("../fonts/warmup.woff2"); } .warmup { font-family: Arial, sans-serif !important; }'
   );
 }
 
@@ -270,7 +269,7 @@ if (mutationDuration < 1.5) {
 
 // -----------------------------------------------------------------------------
 // 基準測試 4：純文字 CSS 改寫引擎吞吐量 (Raw CSS Rewrite Throughput)
-// 門檻：改寫 1,000 條含 @font-face、相對 url()、@media 與 !important 之 CSS 規則，耗時 < 2.0 ms
+// 門檻：改寫 1,000 條含 @font-face、@media 與 !important 之 CSS 規則，耗時 < 2.0 ms
 // -----------------------------------------------------------------------------
 const cssChunks = [];
 for (let i = 0; i < 1000; i++) {
@@ -290,17 +289,16 @@ const largeCssText = cssChunks.join('\n');
 
 let rewrittenCss = '';
 const rewriteDuration = measureStableDuration(() => {
-  rewrittenCss = rewriteCssContent(largeCssText, 'https://cdn.example.com/assets/css/main.css');
+  rewrittenCss = rewriteCssContent(largeCssText);
 }, 3);
 
 const fontFacePreserved = rewrittenCss.includes('@font-face { font-family: "CustomFont-0";');
-const urlResolved = rewrittenCss.includes('url("https://cdn.example.com/assets/fonts/custom-0.woff2")');
 
 console.log(`[基準 4] 純文字 CSS 改寫引擎吞吐量 (rewriteCssContent)：`);
-console.log(`  - 規則總數：1,000 條 (含 @font-face 保護與相對路徑轉絕對路徑)`);
+console.log(`  - 規則總數：1,000 條 (含 @font-face 與 @media 保護)`);
 console.log(`  - 改寫總耗時：${rewriteDuration.toFixed(3)} ms (門檻: < 2.000 ms)`);
 
-if (rewriteDuration < 2.0 && fontFacePreserved && urlResolved) {
+if (rewriteDuration < 2.0 && fontFacePreserved) {
   console.log('  [PASS] 純文字 CSS 改寫吞吐量與語法保護完全達標。\n');
 } else {
   console.error('  [FAIL] 純文字 CSS 改寫耗時超標或規則異常！\n');

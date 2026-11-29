@@ -36,36 +36,6 @@
 (() => {
   'use strict';
 
-  // --- 零成本條件式剖析器 (Profiling Infrastructure - Issue #2 Task 0) ---
-  const PROFILE = (() => {
-    try {
-      return typeof localStorage !== 'undefined' && localStorage.getItem('fp-profile') === '1';
-    } catch {
-      return false;
-    }
-  })();
-  const prof = PROFILE ? { t: Object.create(null), n: Object.create(null), d: Object.create(null) } : null;
-  const wrap = (name, fn) => {
-    if (!PROFILE) return fn;
-    return function(...args) {
-      const depth = prof.d[name] || 0;
-      prof.d[name] = depth + 1;
-      const start = depth === 0 ? performance.now() : 0;
-      try {
-        return fn.apply(this, args);
-      } finally {
-        prof.d[name] = depth;
-        if (depth === 0) {
-          prof.t[name] = (prof.t[name] || 0) + (performance.now() - start);
-        }
-        prof.n[name] = (prof.n[name] || 0) + 1;
-      }
-    };
-  };
-  if (PROFILE && typeof window !== 'undefined') {
-    window.__fpProf = prof;
-  }
-
   // --- 字型配置常數 ---
   const SANS_FONTS = ['"Google Sans"', '"Google Sans Flex"', '"Noto Sans CJK TC"'];
   const MONO_FONTS = ['"Intel One Mono"', '"Noto Sans Mono CJK TC"'];
@@ -93,9 +63,6 @@
 
   // 字型家族字串專用圖示特徵正則（不含選擇器組合子與正向前瞻，大幅加速字型名稱冷解析）
   const ICON_FONT_FAMILY_REGEX = /icon|fa-|fontawesome|\bfa[srbltd]?\b|lucide|ri-|tabler|ti-|lumi|glyph|symbol|feather|icomoon|fontello|entypo|flowplayer/i;
-
-  // 中性選擇器下之字型字串單次快速預篩正則（純字面量子字串、零邊界斷言與量詞，一次掃描同時排除圖示、等寬與 CSS 變數）
-  const FONT_SPECIAL_FAST_REGEX = /icon|fa|fontawesome|lucide|ri-|tabler|ti-|lumi|glyph|symbol|feather|icomoon|fontello|entypo|flowplayer|mono|consolas|monaco|menlo|courier|fira|source|cascadia|inconsolata|var\(/i;
 
   // 具體標準正文與中文字型特徵（依網頁出現頻率排序，優先命中常見西文與系統字型）
   const SPECIFIC_TEXT_FONT_REGEX = /arial|helvetica|roboto|system-ui|-apple-system|blinkmacsystemfont|segoe\s*ui|noto\s*sans|pingfang|microsoft\s*jhenghei|heiti|apple\s*lihei|ubuntu|cantarell|meiryo/i;
@@ -155,6 +122,16 @@
     '.ace_line'
   ].join(', ');
 
+  const BASE_CSS_TEXT = `
+:where(html, body, :host) { font-family: ${BASE_SANS_STACK}; }
+:where(code, pre, kbd, samp, tt, var) { font-family: ${BASE_MONO_STACK}; }
+:where(h1, h2, h3, h4, h5, h6, p, blockquote, q, li, dt, dd, td, th, label, summary, details) { font-family: ${BASE_SANS_STACK}; }
+:where(input, textarea, select, button, [contenteditable="true"]) { font-family: ${BASE_SANS_STACK}; }
+`;
+  const EDITOR_CSS_TEXT = `
+:where(${EDITOR_CONTAINER_SELECTORS}) { font-family: ${BASE_MONO_STACK} !important; }
+`;
+
   // 弱引用記錄集合（防止記憶體洩漏）
   const processedStyleSheets = new WeakSet();
   const processedShadowRoots = new WeakSet();
@@ -191,35 +168,18 @@
 
   // 初始化與 Hook 狀態旗標（保證冪等性）
   let isInitialized = false;
-  let isCSSPrototypesHooked = false;
   let isShadowDOMHooked = false;
 
-  // 有界 FIFO 快取結構（依 4 種選擇器語意狀態分表，免除字串拼接配置；搭配持久迭代器達成零配置淘汰）
+  // 有界 FIFO 快取結構（依 4 種選擇器語意狀態分表，免除字串拼接配置）
   const MAX_CACHE_SIZE = 1000;
   const MAX_SELECTOR_CACHE_SIZE = 4096;
-  const neutralFontCache = new Map();
-  const fontCache = new Map();
-  const iconStateFontCache = new Map();
-  const dualStateFontCache = new Map();
-  const stateFontCaches = [neutralFontCache, fontCache, iconStateFontCache, dualStateFontCache];
-  const stateCacheIters = [
-    neutralFontCache.keys(),
-    fontCache.keys(),
-    iconStateFontCache.keys(),
-    dualStateFontCache.keys()
-  ];
+  const fontCaches = Array.from({ length: 4 }, () => new Map());
+  const fontCache = fontCaches[0];
   const selectorStateCache = new Map();
-  let selectorStateIter = selectorStateCache.keys();
 
   // 冪等性快速前綴判定正則（O(1) 時間，零字串拷貝與配置開銷）
   const ALREADY_SANS_REGEX = /^\s*['"]?\s*(?:google sans|noto sans cjk tc)/i;
   const ALREADY_MONO_REGEX = /^\s*['"]?\s*(?:intel one mono|noto sans mono cjk tc)/i;
-
-  // CSS 保留系統關鍵字 O(1) 查詢集合（免除每次呼叫正規表示式引擎）
-  const CSS_SYSTEM_KEYWORDS_SET = new Set([
-    'inherit', 'initial', 'unset', 'revert', 'revert-layer',
-    'INHERIT', 'INITIAL', 'UNSET', 'REVERT', 'REVERT-LAYER'
-  ]);
 
   // 是否存在跨域樣式表標記
   let hasCorsSheets = false;
@@ -233,25 +193,17 @@
   let isRuleBatchScheduled = false;
 
   /**
-   * 寫入指定語意狀態之字型快取（達上限時透過持久 MapIterator 執行 O(1) FIFO 單筆淘汰，免除重複建構迭代器）
-   * @param {number} stateIdx 選擇器語意狀態索引 (0..3)
-   * @param {string} key 快取鍵
-   * @param {string} val 快取值
+   * 寫入有界 FIFO 快取（達上限時淘汰最舊單筆項目，保留熱點快取）
+   * @param {Map} cacheMap 目標快取表
+   * @param {number} maxSize 容量上限
+   * @param {*} key 快取鍵
+   * @param {*} val 快取值
    */
-  function setStateCacheEntry(stateIdx, key, val) {
-    const targetMap = stateFontCaches[stateIdx];
-    if (targetMap.size >= MAX_CACHE_SIZE) {
-      let step = stateCacheIters[stateIdx].next();
-      if (step.done) {
-        const freshIter = targetMap.keys();
-        stateCacheIters[stateIdx] = freshIter;
-        step = freshIter.next();
-      }
-      if (!step.done) {
-        targetMap.delete(step.value);
-      }
+  function setBoundedCache(cacheMap, maxSize, key, val) {
+    if (cacheMap.size >= maxSize) {
+      cacheMap.delete(cacheMap.keys().next().value);
     }
-    targetMap.set(key, val);
+    cacheMap.set(key, val);
   }
 
   /**
@@ -271,17 +223,7 @@
       const selMono = MONO_SELECTOR_REGEX.test(selector);
       state = selIcon ? (selMono ? 3 : 2) : selMono ? 1 : 0;
     }
-    if (selectorStateCache.size >= MAX_SELECTOR_CACHE_SIZE) {
-      let step = selectorStateIter.next();
-      if (step.done) {
-        selectorStateIter = selectorStateCache.keys();
-        step = selectorStateIter.next();
-      }
-      if (!step.done) {
-        selectorStateCache.delete(step.value);
-      }
-    }
-    selectorStateCache.set(selector, state);
+    setBoundedCache(selectorStateCache, MAX_SELECTOR_CACHE_SIZE, selector, state);
     return state;
   }
 
@@ -427,41 +369,11 @@
    * @returns {boolean} 是否已前置
    */
   function isAlreadyPrepended(fontFamily, isMono) {
-    if (!fontFamily) return false;
-    const c0 = fontFamily.charCodeAt(0);
-    // 快速首字元預篩：'G'/'g' (71/103), 'N'/'n' (78/110), 'I'/'i' (73/105), '"' (34), "'" (39), 空白 (<=32)
-    if (
-      c0 !== 34 &&
-      c0 !== 39 &&
-      c0 !== 71 &&
-      c0 !== 103 &&
-      c0 !== 78 &&
-      c0 !== 110 &&
-      c0 !== 73 &&
-      c0 !== 105 &&
-      c0 > 32
-    ) {
-      return false;
-    }
-    if (c0 === 34 || c0 === 39) {
-      const c1 = fontFamily.charCodeAt(1);
-      if (
-        c1 !== 71 &&
-        c1 !== 103 &&
-        c1 !== 78 &&
-        c1 !== 110 &&
-        c1 !== 73 &&
-        c1 !== 105 &&
-        c1 > 32
-      ) {
-        return false;
-      }
-    }
-    return isMono ? ALREADY_MONO_REGEX.test(fontFamily) : ALREADY_SANS_REGEX.test(fontFamily);
+    return Boolean(fontFamily) && (isMono ? ALREADY_MONO_REGEX.test(fontFamily) : ALREADY_SANS_REGEX.test(fontFamily));
   }
 
   /**
-   * 前置字型字串處理純函數（整合 4 態分表零配置快取與單次快速預篩）
+   * 前置字型字串處理純函數（整合 4 態分表零配置快取）
    * 將任意選擇器降維映射至 4 種語意狀態（中性 / 等寬 / 圖示 / 雙重），跨規則快取命中率 > 99% 且零快取鍵字串拼接
    * @param {string} fontFamily 原始 font-family 值
    * @param {string} [selector=''] 對應的選擇器（輔助判斷）
@@ -473,7 +385,7 @@
     }
 
     const selState = selector ? getSelectorState(selector) : 0;
-    const targetCache = stateFontCaches[selState];
+    const targetCache = fontCaches[selState];
 
     const len = fontFamily.length;
     const hasEdgeSpace = fontFamily.charCodeAt(0) <= 32 || fontFamily.charCodeAt(len - 1) <= 32;
@@ -496,42 +408,11 @@
       }
     }
 
-    if (trimmed.length <= 12 && (CSS_SYSTEM_KEYWORDS_SET.has(trimmed) || CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed))) {
+    if (trimmed.length <= 12 && CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed)) {
       if (!hasEdgeSpace) {
-        setStateCacheEntry(selState, trimmed, fontFamily);
+        setBoundedCache(targetCache, MAX_CACHE_SIZE, trimmed, fontFamily);
       }
       return fontFamily;
-    }
-
-    // 中性選擇器快速路徑：以單一無斷言字面量正則同時排除圖示、等寬與 var()，省去多輪重複掃描
-    if (selState === 0) {
-      if (!FONT_SPECIAL_FAST_REGEX.test(trimmed)) {
-        if (isAlreadyPrepended(trimmed, false)) {
-          const unchanged = hasEdgeSpace ? trimmed : fontFamily;
-          setStateCacheEntry(0, trimmed, unchanged);
-          return fontFamily;
-        }
-        const sansResult = SANS_PREPEND_STR + trimmed;
-        setStateCacheEntry(0, trimmed, sansResult);
-        return sansResult;
-      }
-
-      if (isIconFont('', trimmed, false)) {
-        const unchanged = hasEdgeSpace ? trimmed : fontFamily;
-        setStateCacheEntry(0, trimmed, unchanged);
-        return fontFamily;
-      }
-
-      const mono = isMonospace('', trimmed, false);
-      if (isAlreadyPrepended(trimmed, mono)) {
-        const unchanged = hasEdgeSpace ? trimmed : fontFamily;
-        setStateCacheEntry(0, trimmed, unchanged);
-        return fontFamily;
-      }
-
-      const result = (mono ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
-      setStateCacheEntry(0, trimmed, result);
-      return result;
     }
 
     const selIcon = selState >= 2;
@@ -539,7 +420,7 @@
     // 特例一：圖示字型排除保護
     if (isIconFont(selector, trimmed, selIcon)) {
       const unchanged = hasEdgeSpace ? trimmed : fontFamily;
-      setStateCacheEntry(selState, trimmed, unchanged);
+      setBoundedCache(targetCache, MAX_CACHE_SIZE, trimmed, unchanged);
       return fontFamily;
     }
 
@@ -549,186 +430,13 @@
     // 冪等性防重複檢查
     if (isAlreadyPrepended(trimmed, mono)) {
       const unchanged = hasEdgeSpace ? trimmed : fontFamily;
-      setStateCacheEntry(selState, trimmed, unchanged);
+      setBoundedCache(targetCache, MAX_CACHE_SIZE, trimmed, unchanged);
       return fontFamily;
     }
 
     // 特例三：若含有 CSS 變數 var(...)，在其前方前置依然是合法 CSS 語法
     const result = (mono ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
-    setStateCacheEntry(selState, trimmed, result);
-    return result;
-  }
-
-  /**
-   * 從 CSS 原始字串之指定偏移位置逆向提取當前規則區塊的選擇器文字
-   * 以 charCodeAt 原地修剪空白邊界，免除雙重 slice().trim() 字串配置
-   * @param {string} cssText 完整 CSS 文字
-   * @param {number} offset 匹配屬性所在偏移量
-   * @returns {string|null} 提取出的選擇器字串（若是 @font-face 等字型定義規則則回傳 null，若無則回傳空字串）
-   */
-  function extractSelectorBefore(cssText, offset) {
-    if (!cssText || typeof offset !== 'number' || offset <= 0) return '';
-    let openBraceIdx = offset - 1;
-    while (openBraceIdx >= 0 && cssText.charCodeAt(openBraceIdx) !== 123) {
-      openBraceIdx--;
-    }
-    if (openBraceIdx <= 0) return '';
-
-    let s = openBraceIdx - 1;
-    while (s >= 0) {
-      const ch = cssText.charCodeAt(s);
-      // 遇到前一個規則結尾 '}' (125)、外層 '@media {' 的 '{' (123) 或 ';' (59) 時停止
-      if (ch === 125 || ch === 123 || ch === 59) {
-        break;
-      }
-      s--;
-    }
-    s++;
-
-    let e = openBraceIdx;
-    while (s < e && cssText.charCodeAt(s) <= 32) s++;
-    while (e > s && cssText.charCodeAt(e - 1) <= 32) e--;
-    if (s >= e) return '';
-
-    if (cssText.charCodeAt(s) === 64) {
-      // 若為 @font-face、@font-palette-values 等字型註冊或自訂描述符，返回 null 哨兵值跳過改寫
-      if ((cssText.charCodeAt(s + 1) | 32) === 102 && /^@font-(?:face|palette-values|feature-values)\b/i.test(cssText.slice(s, e))) {
-        return null;
-      }
-      return '';
-    }
-    return cssText.slice(s, e);
-  }
-
-  /**
-   * 改寫文字版 CSS 內容（用於跨域樣式表重新載入注入或 replaceSync）
-   * 結合原生 indexOf 單趟掃描與 ConsString 繩索拼接，省去上千次正則回呼跨界開銷
-   * @param {string} cssText 原始 CSS 文字
-   * @param {string} [baseUrl=''] 基礎路徑（修復相對 url 資源）
-   * @returns {string} 改寫後的 CSS 文字
-   */
-  function rewriteCssContent(cssText, baseUrl = '') {
-    if (!cssText || typeof cssText !== 'string') return cssText;
-
-    let result = cssText;
-    // 修復相對 url(...) 路徑
-    if (baseUrl && result.includes('url(')) {
-      let normalizedBase = '';
-      let baseParentDir = '';
-      try {
-        const parsedBase = new URL(baseUrl);
-        const lastSlash = parsedBase.pathname.lastIndexOf('/');
-        const dirPath = lastSlash !== -1 ? parsedBase.pathname.slice(0, lastSlash + 1) : '/';
-        normalizedBase = `${parsedBase.origin}${dirPath}`;
-        const parentSlash = dirPath.length > 1 ? dirPath.lastIndexOf('/', dirPath.length - 2) : -1;
-        baseParentDir = parentSlash !== -1 ? `${parsedBase.origin}${dirPath.slice(0, parentSlash + 1)}` : normalizedBase;
-      } catch {
-        // 忽略無效 baseUrl
-      }
-
-      result = result.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (match, quote, rawUrl) => {
-        const trimmed = rawUrl.trim();
-        if (!trimmed) return match;
-        const c0 = trimmed.charCodeAt(0);
-        // 快速排除 '#' (35) 或協定相對/絕對路徑
-        if (
-          c0 === 35 ||
-          trimmed.startsWith('data:') ||
-          trimmed.startsWith('blob:') ||
-          trimmed.startsWith('http://') ||
-          trimmed.startsWith('https://') ||
-          trimmed.startsWith('//')
-        ) {
-          return match;
-        }
-        const q = quote || '"';
-        // 針對最常見的 '../xxx' 與 './xxx' 或純相對檔名執行零配置字串拼接，免除每次建構 new URL() 實例開銷
-        if (normalizedBase && !trimmed.includes('://')) {
-          if (trimmed.startsWith('../') && !trimmed.startsWith('../../') && baseParentDir) {
-            return `url(${q}${baseParentDir}${trimmed.slice(3)}${q})`;
-          }
-          if (trimmed.startsWith('./') && !trimmed.includes('../')) {
-            return `url(${q}${normalizedBase}${trimmed.slice(2)}${q})`;
-          }
-          if (c0 !== 47 && !trimmed.startsWith('.') && !trimmed.includes('../')) {
-            return `url(${q}${normalizedBase}${trimmed}${q})`;
-          }
-        }
-        try {
-          const absUrl = new URL(trimmed, baseUrl).href;
-          return `url(${q}${absUrl}${q})`;
-        } catch {
-          return match;
-        }
-      });
-    }
-
-    // 替換 font-family 宣告：優先以原生 indexOf 單趟掃描（若無小寫匹配再退回大小寫不敏感正則）
-    let idx = result.indexOf('font-family', 0);
-    if (idx !== -1) {
-      let out = '';
-      let lastPos = 0;
-      const len = result.length;
-      while (idx !== -1) {
-        const prevCh = idx > 0 ? result.charCodeAt(idx - 1) : 0;
-        let p = idx + 11;
-        while (p < len && result.charCodeAt(p) <= 32) p++;
-        if (prevCh !== 45 && p < len && result.charCodeAt(p) === 58) {
-          p++;
-          while (p < len && result.charCodeAt(p) <= 32) p++;
-          const valStart = p;
-          let endIdx = p;
-          let bangIdx = -1;
-          while (endIdx < len) {
-            const ch = result.charCodeAt(endIdx);
-            if (ch === 59 || ch === 125) break;
-            if (ch === 33 && bangIdx === -1) bangIdx = endIdx;
-            endIdx++;
-          }
-          let valEnd = bangIdx !== -1 ? bangIdx : endIdx;
-          let hasImportant = false;
-          if (bangIdx !== -1) {
-            let bStart = bangIdx + 1;
-            let bEnd = endIdx;
-            while (bStart < bEnd && result.charCodeAt(bStart) <= 32) bStart++;
-            while (bEnd > bStart && result.charCodeAt(bEnd - 1) <= 32) bEnd--;
-            if (bEnd - bStart === 9 && (result.startsWith('important', bStart) || /^important$/i.test(result.slice(bStart, bEnd)))) {
-              hasImportant = true;
-            } else {
-              endIdx = bangIdx;
-            }
-          }
-          while (valEnd > valStart && result.charCodeAt(valEnd - 1) <= 32) valEnd--;
-          if (valEnd > valStart) {
-            const selector = extractSelectorBefore(result, idx);
-            if (selector !== null) {
-              const fontVal = result.slice(valStart, valEnd);
-              const prepended = prependFontFamily(fontVal, selector);
-              if (prepended && prepended !== fontVal) {
-                out += result.slice(lastPos, idx) + 'font-family: ' + prepended + (hasImportant ? ' !important' : '');
-                lastPos = endIdx;
-              }
-            }
-          }
-          idx = result.indexOf('font-family', endIdx);
-        } else {
-          idx = result.indexOf('font-family', idx + 11);
-        }
-      }
-      if (lastPos > 0) {
-        result = out + result.slice(lastPos);
-      }
-    } else if (/font-family/i.test(result)) {
-      result = result.replace(/font-family\s*:\s*([^;!}]+)(!important)?/gi, (match, fontVal, important, offset, fullStr) => {
-        if (!fontVal) return match;
-        const selector = extractSelectorBefore(fullStr, offset);
-        if (selector === null) return match;
-        const prepended = prependFontFamily(fontVal, selector);
-        if (!prepended || prepended === fontVal) return match;
-        return `font-family: ${prepended}${important ? ' !important' : ''}`;
-      });
-    }
-
+    setBoundedCache(targetCache, MAX_CACHE_SIZE, trimmed, result);
     return result;
   }
 
@@ -761,27 +469,26 @@
   }
 
   /**
-   * 自跨域樣式表原始文字中僅萃取有異動 font-family 或字型變數之最小規則集合
-   * 將 font-family 與 --*font* 兩條命中串流依偏移量合併為單趟掃描，共用同一個 SMI 大括號堆疊；
-   * 結構字元（{ } 引號 註解）以原生 indexOf 跳躍並快取下一個位置，免除逐字元 JS 迴圈
+   * 共用單趟 CSS 字型掃描器：以原生 indexOf 跳躍字串、註解與大括號結構
    * @param {string} cssText 原始 CSS 文字
-   * @returns {string} 僅包含字型覆寫規則之精簡 CSS 文字
+   * @param {boolean} extractOnly true 僅萃取最小字型/變數覆寫規則；false 就地改寫 font-family 宣告並保留全文
+   * @returns {string} 處理後的 CSS 文字
    */
-  function extractFontOverrideCss(cssText) {
-    if (!cssText || typeof cssText !== 'string') return '';
+  function transformCssFonts(cssText, extractOnly) {
+    if (!cssText || typeof cssText !== 'string') return extractOnly ? '' : cssText;
     const hasLower = cssText.indexOf('font-family') !== -1;
     const searchStr = hasLower ? cssText : (/font-family/i.test(cssText) ? cssText.toLowerCase() : '');
-    const varRegex = cssText.indexOf('--') !== -1 ? /--[\w-]*(?:font|family)[\w-]*(?=\s*:)/gi : null;
+    const varRegex = extractOnly && cssText.indexOf('--') !== -1 ? /--[\w-]*(?:font|family)[\w-]*(?=\s*:)/gi : null;
     let varMatch = varRegex ? varRegex.exec(cssText) : null;
     let fontIdx = searchStr ? searchStr.indexOf('font-family', 0) : -1;
-    if (fontIdx === -1 && varMatch === null) return '';
+    if (fontIdx === -1 && varMatch === null) return extractOnly ? '' : cssText;
 
     const len = cssText.length;
     const braceStack = [];
     const headerCache = new Map();
     const skipHeaderRegex = /^@(?:-[a-z]+-)?(?:font-face|font-palette-values|font-feature-values|keyframes|property|counter-style|page)\b/i;
 
-    // 單調前進之結構字元掃描游標與各結構字元下一個位置快取（-2 代表尚未查詢，-1 代表後續已不存在，永不重查）
+    // 單調前進之結構字元掃描游標與各結構字元下一個位置快取（-2 代表尚未查詢，-1 代表後續已不存在）
     let cursor = 0;
     let nextOpen = -2;
     let nextClose = -2;
@@ -790,7 +497,6 @@
     let nextComment = -2;
     let nextNewline = -2;
 
-    // 推進大括號堆疊至 toIdx（安全跳過註解與字串字面量；字串依 CSS 規範於換行處終止）
     const advanceTo = (toIdx) => {
       while (cursor < toIdx) {
         if (nextOpen !== -1 && nextOpen < cursor) nextOpen = cssText.indexOf('{', cursor);
@@ -854,26 +560,24 @@
     };
 
     let out = '';
+    let lastPos = 0;
     const emitBlock = (declStr) => {
       if (!declStr || braceStack.length === 0) return;
       let prefix = '';
       let suffix = '';
       for (let k = 0; k < braceStack.length; k++) {
         const hdr = getHeader(braceStack[k]);
-        if (!hdr) return;
-        if (hdr.charCodeAt(0) === 64 && skipHeaderRegex.test(hdr)) return;
+        if (!hdr || (hdr.charCodeAt(0) === 64 && skipHeaderRegex.test(hdr))) return;
         prefix += hdr + '{';
         suffix += '}';
       }
       out += prefix + declStr + suffix + '\n';
     };
 
-    // 宣告值解析結果（閉包變數避免每次配置物件）
     let declValStart = 0;
     let declValEnd = 0;
     let declEnd = 0;
     let declImportant = false;
-    // 自冒號後之位置解析宣告值範圍、結尾與 !important 旗標
     const parseDeclValue = (afterColon) => {
       let p = afterColon;
       while (p < len && cssText.charCodeAt(p) <= 32) p++;
@@ -920,7 +624,6 @@
     };
 
     while (fontIdx !== -1 || varMatch !== null) {
-      // 依偏移量合併兩條命中串流，保證大括號游標單調前進
       if (varMatch !== null && (fontIdx === -1 || varMatch.index < fontIdx)) {
         const propName = varMatch[0];
         const varIdx = varMatch.index;
@@ -974,7 +677,7 @@
       }
 
       parseDeclValue(p + 1);
-      if (declValEnd > declValStart && braceStack.length > 0) {
+      if (declValEnd > declValStart && (braceStack.length > 0 || !extractOnly)) {
         let selector = '';
         let shouldSkip = false;
         for (let k = braceStack.length - 1; k >= 0; k--) {
@@ -993,14 +696,38 @@
           const fontVal = cssText.slice(declValStart, declValEnd);
           const prepended = prependFontFamily(fontVal, selector);
           if (prepended && prepended !== fontVal) {
-            emitBlock('font-family:' + prepended + (declImportant ? '!important;' : ';'));
+            if (extractOnly) {
+              emitBlock('font-family:' + prepended + (declImportant ? '!important;' : ';'));
+            } else {
+              out += cssText.slice(lastPos, idx) + 'font-family: ' + prepended + (declImportant ? ' !important' : '');
+              lastPos = declEnd;
+            }
           }
         }
       }
       fontIdx = searchStr.indexOf('font-family', declEnd);
     }
 
-    return out;
+    if (extractOnly) return out;
+    return lastPos > 0 ? out + cssText.slice(lastPos) : cssText;
+  }
+
+  /**
+   * 就地改寫文字版 CSS 中的 font-family 宣告（供 insertRule / replaceSync / replace 使用）
+   * @param {string} cssText 原始 CSS 文字
+   * @returns {string} 改寫後的 CSS 文字
+   */
+  function rewriteCssContent(cssText) {
+    return transformCssFonts(cssText, false);
+  }
+
+  /**
+   * 自跨域樣式表原始文字中僅萃取有異動 font-family 或字型變數之最小規則集合
+   * @param {string} cssText 原始 CSS 文字
+   * @returns {string} 僅包含字型覆寫規則之精簡 CSS 文字
+   */
+  function extractFontOverrideCss(cssText) {
+    return transformCssFonts(cssText, true);
   }
 
   /**
@@ -1011,18 +738,11 @@
     try {
       if (typeof CSSStyleSheet === 'function' && 'replaceSync' in CSSStyleSheet.prototype) {
         sharedBaseSheet = new CSSStyleSheet();
-        sharedBaseSheet.replaceSync(`
-:where(html, body, :host) { font-family: ${BASE_SANS_STACK}; }
-:where(code, pre, kbd, samp, tt, var) { font-family: ${BASE_MONO_STACK}; }
-:where(h1, h2, h3, h4, h5, h6, p, blockquote, q, li, dt, dd, td, th, label, summary, details) { font-family: ${BASE_SANS_STACK}; }
-:where(input, textarea, select, button, [contenteditable="true"]) { font-family: ${BASE_SANS_STACK}; }
-`);
+        sharedBaseSheet.replaceSync(BASE_CSS_TEXT);
         processedStyleSheets.add(sharedBaseSheet);
 
         sharedEditorSheet = new CSSStyleSheet();
-        sharedEditorSheet.replaceSync(`
-:where(${EDITOR_CONTAINER_SELECTORS}) { font-family: ${BASE_MONO_STACK} !important; }
-`);
+        sharedEditorSheet.replaceSync(EDITOR_CSS_TEXT);
         processedStyleSheets.add(sharedEditorSheet);
       }
     } catch {
@@ -1054,47 +774,20 @@
     const parent = targetRoot.head || targetRoot.documentElement || targetRoot;
     if (!parent || !parent.appendChild) return;
 
-    // 1. 注入基礎低優先度 :where 降級樣式（涵蓋常見文字區塊標籤，提供安全全站排版墊底）
-    if (!parent.querySelector || !parent.querySelector(`#${BASE_STYLE_ID}`)) {
-      const baseStyle = document.createElement('style');
-      baseStyle.id = BASE_STYLE_ID;
-      baseStyle.textContent = `
-:where(html, body, :host) {
-  font-family: ${BASE_SANS_STACK};
-}
-:where(code, pre, kbd, samp, tt, var) {
-  font-family: ${BASE_MONO_STACK};
-}
-:where(h1, h2, h3, h4, h5, h6, p, blockquote, q, li, dt, dd, td, th, label, summary, details) {
-  font-family: ${BASE_SANS_STACK};
-}
-:where(input, textarea, select, button, [contenteditable="true"]) {
-  font-family: ${BASE_SANS_STACK};
-}
-`;
+    const styleDefs = [
+      [BASE_STYLE_ID, BASE_CSS_TEXT],
+      [EDITOR_STYLE_ID, EDITOR_CSS_TEXT]
+    ];
+    for (let i = 0; i < styleDefs.length; i++) {
+      const [id, cssText] = styleDefs[i];
+      if (parent.querySelector && parent.querySelector(`#${id}`)) continue;
+      const styleEl = document.createElement('style');
+      styleEl.id = id;
+      styleEl.textContent = cssText;
       try {
-        parent.appendChild(baseStyle);
-        if (baseStyle.sheet) {
-          processedStyleSheets.add(baseStyle.sheet);
-        }
-      } catch {
-        // 容錯防禦
-      }
-    }
-
-    // 2. 特例四：注入網頁程式碼編輯器專用等寬保證樣式
-    if (!parent.querySelector || !parent.querySelector(`#${EDITOR_STYLE_ID}`)) {
-      const editorStyle = document.createElement('style');
-      editorStyle.id = EDITOR_STYLE_ID;
-      editorStyle.textContent = `
-:where(${EDITOR_CONTAINER_SELECTORS}) {
-  font-family: ${BASE_MONO_STACK} !important;
-}
-`;
-      try {
-        parent.appendChild(editorStyle);
-        if (editorStyle.sheet) {
-          processedStyleSheets.add(editorStyle.sheet);
+        parent.appendChild(styleEl);
+        if (styleEl.sheet) {
+          processedStyleSheets.add(styleEl.sheet);
         }
       } catch {
         // 容錯防禦
@@ -1320,8 +1013,8 @@
             }
           })
           .catch(() => {
-            // 同 origin 失敗熔斷：記錄無法通過 CORS 讀取之 origin，避免後續同主機樣式表重複觸發紅字
-            if (parsedUrl && parsedUrl.origin && failedFetchOrigins.size < MAX_FAILED_ORIGINS) {
+            // 同 origin 失敗熔斷：僅記錄具 tuple origin 之主機，排除 opaque origin ("null") 字串碰撞
+            if (parsedUrl && parsedUrl.origin && parsedUrl.origin !== 'null' && failedFetchOrigins.size < MAX_FAILED_ORIGINS) {
               failedFetchOrigins.add(parsedUrl.origin);
             }
             // fetch 失敗時退避至空閒計算樣式修補
@@ -1345,16 +1038,20 @@
     processRules(rules, hasFontVars);
   }
 
+  function getSchedulerApi() {
+    if (typeof scheduler !== 'undefined' && scheduler) return scheduler;
+    if (typeof window !== 'undefined' && 'scheduler' in window && window.scheduler) return window.scheduler;
+    return null;
+  }
+
   /**
    * 以漸進增強特性檢測讓出主執行緒控制權（優先使用 scheduler.yield()，不支援時退回 setTimeout）
    * @returns {Promise<void>}
    */
   function yieldToMain() {
-    if (typeof scheduler !== 'undefined' && typeof scheduler.yield === 'function') {
-      return scheduler.yield();
-    }
-    if (typeof window !== 'undefined' && 'scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
-      return window.scheduler.yield();
+    const sched = getSchedulerApi();
+    if (sched && typeof sched.yield === 'function') {
+      return sched.yield();
     }
     return new Promise((resolve) => {
       if (typeof setTimeout === 'function') {
@@ -1372,11 +1069,9 @@
    * @returns {Promise<*>}
    */
   function scheduleTaskByPriority(callback, priority = 'user-visible') {
-    if (typeof scheduler !== 'undefined' && typeof scheduler.postTask === 'function') {
-      return scheduler.postTask(callback, { priority });
-    }
-    if (typeof window !== 'undefined' && 'scheduler' in window && window.scheduler && typeof window.scheduler.postTask === 'function') {
-      return window.scheduler.postTask(callback, { priority });
+    const sched = getSchedulerApi();
+    if (sched && typeof sched.postTask === 'function') {
+      return sched.postTask(callback, { priority });
     }
     return new Promise((resolve, reject) => {
       if (typeof setTimeout === 'function') {
@@ -1744,12 +1439,13 @@
     }
     isScrollGuardAttached = true;
 
+    const hasNativeScrollEnd = 'onscrollend' in window;
     window.addEventListener('scroll', () => {
       isUserScrolling = true;
-      if (scrollEndFallbackTimer !== null && typeof clearTimeout === 'function') {
-        clearTimeout(scrollEndFallbackTimer);
-      }
-      if (typeof setTimeout === 'function') {
+      if (!hasNativeScrollEnd && typeof setTimeout === 'function') {
+        if (scrollEndFallbackTimer !== null && typeof clearTimeout === 'function') {
+          clearTimeout(scrollEndFallbackTimer);
+        }
         scrollEndFallbackTimer = setTimeout(() => {
           scrollEndFallbackTimer = null;
           onScrollSettled();
@@ -1757,14 +1453,8 @@
       }
     }, { passive: true });
 
-    if ('onscrollend' in window) {
-      window.addEventListener('scrollend', () => {
-        if (scrollEndFallbackTimer !== null && typeof clearTimeout === 'function') {
-          clearTimeout(scrollEndFallbackTimer);
-          scrollEndFallbackTimer = null;
-        }
-        onScrollSettled();
-      }, { passive: true });
+    if (hasNativeScrollEnd) {
+      window.addEventListener('scrollend', onScrollSettled, { passive: true });
     }
   }
 
@@ -2099,74 +1789,60 @@
       // 容錯防禦
     }
 
-    // 3. 攔截 CSSStyleSheet.prototype.insertRule
-    try {
-      if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype.insertRule) {
-        const origInsertRule = CSSStyleSheet.prototype.insertRule;
-        if (!origInsertRule._fpHooked) {
-          const hookedInsert = function(ruleText, index) {
-            if (typeof ruleText === 'string' && ruleText.includes('font-family')) {
-              try {
-                ruleText = rewriteCssContent(ruleText);
-              } catch {
-                // 容錯防禦
+    // 3-5. 攔截 CSSStyleSheet.prototype.insertRule / replaceSync / replace
+    if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype) {
+      const sheetMethods = ['insertRule', 'replaceSync', 'replace'];
+      for (let i = 0; i < sheetMethods.length; i++) {
+        const methodName = sheetMethods[i];
+        try {
+          const origMethod = CSSStyleSheet.prototype[methodName];
+          if (typeof origMethod === 'function' && !origMethod._fpHooked) {
+            const hookedMethod = function(text, ...rest) {
+              if (typeof text === 'string' && text.includes('font-family')) {
+                try {
+                  text = rewriteCssContent(text);
+                } catch {
+                  // 容錯防禦
+                }
               }
-            }
-            return origInsertRule.call(this, ruleText, index);
-          };
-          hookedInsert._fpHooked = true;
-          CSSStyleSheet.prototype.insertRule = hookedInsert;
+              return origMethod.call(this, text, ...rest);
+            };
+            hookedMethod._fpHooked = true;
+            CSSStyleSheet.prototype[methodName] = hookedMethod;
+          }
+        } catch {
+          // 容錯防禦
         }
       }
-    } catch {
-      // 容錯防禦
     }
+  }
 
-    // 4. 攔截 CSSStyleSheet.prototype.replaceSync
-    try {
-      if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype.replaceSync) {
-        const origReplaceSync = CSSStyleSheet.prototype.replaceSync;
-        if (!origReplaceSync._fpHooked) {
-          const hookedSync = function(text) {
-            if (typeof text === 'string' && text.includes('font-family')) {
-              try {
-                text = rewriteCssContent(text);
-              } catch {
-                // 容錯防禦
-              }
-            }
-            return origReplaceSync.call(this, text);
-          };
-          hookedSync._fpHooked = true;
-          CSSStyleSheet.prototype.replaceSync = hookedSync;
-        }
+  /**
+   * 處理動態新增之 <style> 或 <link rel="stylesheet"> 節點（供 Phase 1 與 Phase 2 共用）
+   * @param {Element} node 樣式或連結元素
+   * @param {boolean} [deferLink=false] 是否將外部樣式表交由優先級分片佇列處理
+   * @returns {boolean} 是否需於批次尾端觸發全頁樣式表補掃（僅當 <style> 尚未掛載 sheet 時）
+   */
+  function handleAddedStyleOrLinkNode(node, deferLink = false) {
+    const tagName = node.tagName;
+    if (tagName === 'STYLE' || tagName === 'style') {
+      if (node.sheet) {
+        processStyleSheet(node.sheet);
+        return false;
       }
-    } catch {
-      // 容錯防禦
+      return true;
     }
-
-    // 5. 攔截 CSSStyleSheet.prototype.replace (非同步 Constructable Stylesheet)
-    try {
-      if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype.replace) {
-        const origReplace = CSSStyleSheet.prototype.replace;
-        if (!origReplace._fpHooked) {
-          const hookedAsync = function(text) {
-            if (typeof text === 'string' && text.includes('font-family')) {
-              try {
-                text = rewriteCssContent(text);
-              } catch {
-                // 容錯防禦
-              }
-            }
-            return origReplace.call(this, text);
-          };
-          hookedAsync._fpHooked = true;
-          CSSStyleSheet.prototype.replace = hookedAsync;
-        }
+    if ((tagName === 'LINK' || tagName === 'link') && node.rel === 'stylesheet') {
+      if (node.sheet) {
+        if (deferLink) enqueueStyleSheetForBatch(node.sheet, 'user-visible');
+        else processStyleSheet(node.sheet);
+      } else if (typeof node.addEventListener === 'function') {
+        node.addEventListener('load', () => {
+          if (node.sheet) enqueueStyleSheetForBatch(node.sheet, 'user-visible');
+        }, { once: true });
       }
-    } catch {
-      // 容錯防禦
     }
+    return false;
   }
 
   /**
@@ -2180,9 +1856,8 @@
       return;
     }
 
-    const observer = new MutationObserver(wrap('phase2Observer', (mutations) => {
+    const observer = new MutationObserver((mutations) => {
       let shouldScanStylesheets = false;
-      let hasAddedElements = false;
       let hasNewComputedCandidates = false;
       let didMutateStyle = false;
       let modifiedStyleTargets = null;
@@ -2259,13 +1934,9 @@
               const node = added[j];
               if (!node || node.nodeType !== 1) continue;
               const tagName = node.tagName;
-              if (tagName === 'FONT' || tagName === 'font') {
-                if (!hasFontInStyleAttr(node)) {
-                  continue;
-                }
+              if ((tagName === 'FONT' || tagName === 'font') && !hasFontInStyleAttr(node)) {
+                continue;
               }
-
-              hasAddedElements = true;
 
               if (needAncestorCheck) {
                 if (mutTarget && node.parentNode === mutTarget) {
@@ -2297,19 +1968,9 @@
                 processShadowRoot(node.shadowRoot);
               }
 
-              if (tagName === 'STYLE' || tagName === 'style') {
-                if (node.sheet) {
-                  processStyleSheet(node.sheet);
-                } else {
+              if (tagName === 'STYLE' || tagName === 'style' || tagName === 'LINK' || tagName === 'link') {
+                if (handleAddedStyleOrLinkNode(node, true)) {
                   shouldScanStylesheets = true;
-                }
-              } else if ((tagName === 'LINK' || tagName === 'link') && node.rel === 'stylesheet') {
-                if (node.sheet) {
-                  enqueueStyleSheetForBatch(node.sheet, 'user-visible');
-                } else if (typeof node.addEventListener === 'function') {
-                  node.addEventListener('load', () => {
-                    if (node.sheet) enqueueStyleSheetForBatch(node.sheet, 'user-visible');
-                  }, { once: true });
                 }
               } else {
                 // 檢查節點自身行內樣式
@@ -2317,74 +1978,24 @@
                   didMutateStyle = true;
                 }
 
-                // 淺層容器（<= 8 個直接子元素且無孫代）直接走訪，省去 querySelectorAll 開銷；深層容器改以快速 [style], style, link 查詢
-                const firstChild = node.firstElementChild;
-                if (firstChild) {
-                  let shallowCount = 0;
-                  let hasGrandChild = false;
-                  let childPtr = firstChild;
-                  while (childPtr) {
-                    shallowCount++;
-                    if (childPtr.firstElementChild || shallowCount > 8) {
-                      hasGrandChild = true;
-                      break;
-                    }
-                    childPtr = childPtr.nextElementSibling;
-                  }
-
-                  if (!hasGrandChild) {
-                    childPtr = firstChild;
-                    while (childPtr) {
-                      const subTag = childPtr.tagName;
-                      if (!OB_PRUNE_TAGS_SET.has(subTag)) {
-                        if (childPtr.shadowRoot) processShadowRoot(childPtr.shadowRoot);
-                        if (subTag === 'STYLE' || subTag === 'style') {
-                          if (childPtr.sheet) processStyleSheet(childPtr.sheet);
-                          else shouldScanStylesheets = true;
-                        } else if ((subTag === 'LINK' || subTag === 'link') && childPtr.rel === 'stylesheet') {
-                          if (childPtr.sheet) enqueueStyleSheetForBatch(childPtr.sheet, 'user-visible');
-                          else if (typeof childPtr.addEventListener === 'function') {
-                            const linkNode = childPtr;
-                            linkNode.addEventListener('load', () => {
-                              if (linkNode.sheet) enqueueStyleSheetForBatch(linkNode.sheet, 'user-visible');
-                            }, { once: true });
-                          }
-                        } else if (hasFontInStyleAttr(childPtr) && patchElementInlineStyle(childPtr)) {
-                          didMutateStyle = true;
+                // 僅對具子元素之容器執行單次原生子樹查詢（葉節點維持 firstElementChild O(1) 短路）
+                if (node.firstElementChild && typeof node.querySelectorAll === 'function') {
+                  try {
+                    const subItems = node.querySelectorAll('[style], style, link[rel="stylesheet"]');
+                    const subLen = subItems.length;
+                    for (let k = 0; k < subLen; k++) {
+                      const subNode = subItems[k];
+                      const subTag = subNode.tagName;
+                      if (subTag === 'STYLE' || subTag === 'style' || subTag === 'LINK' || subTag === 'link') {
+                        if (handleAddedStyleOrLinkNode(subNode, true)) {
+                          shouldScanStylesheets = true;
                         }
+                      } else if (hasFontInStyleAttr(subNode) && patchElementInlineStyle(subNode)) {
+                        didMutateStyle = true;
                       }
-                      childPtr = childPtr.nextElementSibling;
                     }
-                  } else if (typeof node.querySelectorAll === 'function') {
-                    try {
-                      const subItems = node.querySelectorAll('[style], style, link');
-                      const subLen = subItems.length;
-                      for (let k = 0; k < subLen; k++) {
-                        const subNode = subItems[k];
-                        const subTag = subNode.tagName;
-                        if (subTag === 'STYLE' || subTag === 'style') {
-                          if (subNode.sheet) {
-                            processStyleSheet(subNode.sheet);
-                          } else {
-                            shouldScanStylesheets = true;
-                          }
-                        } else if (subTag === 'LINK' || subTag === 'link') {
-                          if (subNode.rel === 'stylesheet') {
-                            if (subNode.sheet) {
-                              enqueueStyleSheetForBatch(subNode.sheet, 'user-visible');
-                            } else if (typeof subNode.addEventListener === 'function') {
-                              subNode.addEventListener('load', () => {
-                                if (subNode.sheet) enqueueStyleSheetForBatch(subNode.sheet, 'user-visible');
-                              }, { once: true });
-                            }
-                          }
-                        } else if (hasFontInStyleAttr(subNode) && patchElementInlineStyle(subNode)) {
-                          didMutateStyle = true;
-                        }
-                      }
-                    } catch {
-                      // 容錯防禦
-                    }
+                  } catch {
+                    // 容錯防禦
                   }
                 }
               }
@@ -2405,7 +2016,7 @@
       if (hasCorsSheets && (hasNewComputedCandidates || !hasInitialComputedSeed || computedCursor < computedCandidates.length)) {
         scheduleIdleComputedStylePatch();
       }
-    }));
+    });
 
     rootToObserverMap.set(targetDoc, observer);
     observer.observe(targetNode, {
@@ -2442,27 +2053,6 @@
 
     // 第一階段（Phase 1）：HTML 串流解析期輕量 <head> 專用監聽器（零 <body> 子樹與屬性監聽開銷）
     let observedHead = null;
-    const handlePhase1StyleNode = (node) => {
-      const tagName = node.tagName;
-      if (tagName === 'STYLE' || tagName === 'style') {
-        if (node.sheet) {
-          processStyleSheet(node.sheet);
-          return false;
-        }
-        return true;
-      }
-      if ((tagName === 'LINK' || tagName === 'link') && node.rel === 'stylesheet') {
-        if (node.sheet) {
-          enqueueStyleSheetForBatch(node.sheet, 'user-visible');
-        } else if (typeof node.addEventListener === 'function') {
-          node.addEventListener('load', () => {
-            if (node.sheet) enqueueStyleSheetForBatch(node.sheet, 'user-visible');
-          }, { once: true });
-        }
-      }
-      return false;
-    };
-
     const phase1Observer = new MutationObserver((mutations) => {
       let shouldScanStylesheets = false;
       const mutLen = mutations.length;
@@ -2484,7 +2074,7 @@
               try {
                 const headItems = node.querySelectorAll('style, link[rel="stylesheet"]');
                 for (let k = 0; k < headItems.length; k++) {
-                  if (handlePhase1StyleNode(headItems[k])) {
+                  if (handleAddedStyleOrLinkNode(headItems[k], true)) {
                     shouldScanStylesheets = true;
                   }
                 }
@@ -2492,7 +2082,7 @@
                 // 容錯防禦
               }
             }
-          } else if (handlePhase1StyleNode(node)) {
+          } else if (handleAddedStyleOrLinkNode(node, true)) {
             shouldScanStylesheets = true;
           }
         }
@@ -2558,18 +2148,6 @@
       return true;
     }
     return false;
-  }
-
-  if (PROFILE) {
-    prependFontFamily = wrap('prependFontFamily', prependFontFamily);
-    rewriteCssContent = wrap('rewriteCssContent', rewriteCssContent);
-    extractFontOverrideCss = wrap('rewriteCssContent', extractFontOverrideCss);
-    processStyleSheet = wrap('processStyleSheet', processStyleSheet);
-    processRules = wrap('processRules', processRules);
-    scanAndPatchInlineStyles = wrap('scanAndPatchInlineStyles', scanAndPatchInlineStyles);
-    patchElementInlineStyle = wrap('patchElementInlineStyle', patchElementInlineStyle);
-    patchComputedStyles = wrap('patchComputedStyles', patchComputedStyles);
-    scanAndPatchShadowRoots = wrap('scanAndPatchShadowRoots', scanAndPatchShadowRoots);
   }
 
   // --- 初始化流程 ---
@@ -2638,7 +2216,6 @@
       MAX_FAILED_ORIGINS,
       failedFetchOrigins,
       fontCache,
-      neutralFontCache,
       selectorStateCache,
       processedStyleSheets,
       observedRoots,

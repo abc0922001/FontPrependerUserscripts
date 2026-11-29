@@ -121,7 +121,7 @@ npm run check
 ```bash
 npm run test
 ```
-* **驗收標準**：`tests/parser.test.js`、`tests/dom.test.js` 與 `tests/sites.test.js` 全部 75 項測試綠燈通過。
+* **驗收標準**：`tests/parser.test.js`、`tests/dom.test.js` 與 `tests/sites.test.js` 全部 83 項測試綠燈通過。
 
 ### 5.3 量化效能評估 (Performance Benchmark)
 ```bash
@@ -131,5 +131,5 @@ npm run bench
   1. **字串解析吞吐量**：10,000 條複雜規則（含選擇器特徵判定）解析耗時 **< 2.0 ms**（平均單條 `< 0.0002 ms`）。
   2. **大型 CSSOM 掃描**：2,000 條樣式規則初次掃描改寫 **< 1.5 ms**。
   3. **突發 DOM 負載**：5,000 個動態節點（含行內樣式改寫）變動主執行緒阻塞 **< 1.5 ms**。
-  4. **純文字 CSS 改寫吞吐量**：1,000 條含 `@font-face` 與相對 `url()` 之規則改寫 **< 2.0 ms**。
+  4. **純文字 CSS 改寫吞吐量**：1,000 條含 `@font-face` 與 `@media` 之規則改寫 **< 2.0 ms**。
   5. **100% Cache Miss 冷解析與記憶體防護檢測**：2,500 筆唯一字型堆疊冷解析與 FIFO 淘汰耗時 **< 2.5 ms**，且所有全域追蹤結構使用 `WeakSet` / `WeakMap`，零強引用洩漏。
