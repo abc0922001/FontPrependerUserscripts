@@ -135,16 +135,24 @@ describe('真實網站排版與邊界條件覆蓋測試 (Real-World Sites Covera
 
       const h5 = document.querySelector('h5.display-card-title');
       const a = h5.querySelector('a');
+      const h5FpId = h5.getAttribute('data-fp');
+      const aFpId = a.getAttribute('data-fp');
 
-      expect(h5.style.getPropertyValue('font-family')).toContain('Google Sans');
-      expect(h5.style.getPropertyValue('font-family')).toContain('Titillium Web');
-      expect(h5.style.getPropertyPriority('font-family')).toBe('important');
+      expect(h5FpId).toBeTruthy();
+      expect(aFpId).toBe(h5FpId);
+      expect(h5.style.getPropertyValue('font-family')).toBe('');
+      expect(a.style.getPropertyValue('font-family')).toBe('');
 
-      expect(a.style.getPropertyValue('font-family')).toContain('Google Sans');
-      expect(a.style.getPropertyValue('font-family')).toContain('Titillium Web');
+      const computedSheet = scopedScript.getComputedOverrideSheet();
+      expect(computedSheet).not.toBeNull();
+      const matchedRule = Array.from(computedSheet.cssRules).find((r) => r.selectorText === `[data-fp="${h5FpId}"]`);
+      expect(matchedRule).toBeDefined();
+      expect(matchedRule.style.getPropertyValue('font-family')).toContain('Google Sans');
+      expect(matchedRule.style.getPropertyValue('font-family')).toContain('Titillium Web');
+      expect(matchedRule.style.getPropertyPriority('font-family')).toBe('important');
     });
 
-    it('patchComputedStyles 修補標題時應跳過內嵌圖示 span（避免 .fa / .icon-* 被強制覆寫）', () => {
+    it('patchComputedStyles 修補標題時應跳過內嵌圖示 span（避免 .fa / .icon-* 被掛上 data-fp）', () => {
       const dom = new JSDOM(`<!DOCTYPE html><html><head></head><body>
         <h3 class="display-card-title">
           <span class="fa fa-fire"></span>
@@ -163,8 +171,9 @@ describe('真實網站排版與邊界條件覆蓋測試 (Real-World Sites Covera
       const iconSpan = h3.querySelector('span.fa-fire');
       const link = h3.querySelector('a');
 
-      expect(h3.style.getPropertyValue('font-family')).toContain('Google Sans');
-      expect(link.style.getPropertyValue('font-family')).toContain('Google Sans');
+      expect(h3.getAttribute('data-fp')).toBeTruthy();
+      expect(link.getAttribute('data-fp')).toBeTruthy();
+      expect(iconSpan.hasAttribute('data-fp')).toBe(false);
       expect(iconSpan.style.getPropertyValue('font-family')).toBe('');
     });
 
@@ -472,17 +481,23 @@ describe('真實網站排版與邊界條件覆蓋測試 (Real-World Sites Covera
       const metaDate = document.querySelector('.jeg_meta_date');
       const metaAuthor = document.querySelector('.jeg_meta_author a');
 
-      const dateFont = metaDate.style.getPropertyValue('font-family');
-      const authorFont = metaAuthor.style.getPropertyValue('font-family');
+      const dateFpId = metaDate.getAttribute('data-fp');
+      const authorFpId = metaAuthor.getAttribute('data-fp');
 
-      expect(dateFont.startsWith(SANS_PREPEND_STR)).toBe(true);
-      expect(dateFont).toContain('Apple Lihei Pro');
-      expect(dateFont).toContain('Google Sans');
-      expect(metaDate.style.getPropertyPriority('font-family')).toBe('important');
+      expect(dateFpId).toBeTruthy();
+      expect(authorFpId).toBe(dateFpId);
+      expect(metaDate.style.getPropertyValue('font-family')).toBe('');
+      expect(metaAuthor.style.getPropertyValue('font-family')).toBe('');
 
-      expect(authorFont.startsWith(SANS_PREPEND_STR)).toBe(true);
-      expect(authorFont).toContain('Apple Lihei Pro');
-      expect(authorFont).toContain('Google Sans');
+      const computedSheet = scopedScript.getComputedOverrideSheet();
+      expect(computedSheet).not.toBeNull();
+      const matchedRule = Array.from(computedSheet.cssRules).find((r) => r.selectorText === `[data-fp="${dateFpId}"]`);
+      expect(matchedRule).toBeDefined();
+      const ruleFont = matchedRule.style.getPropertyValue('font-family');
+      expect(ruleFont.startsWith(SANS_PREPEND_STR)).toBe(true);
+      expect(ruleFont).toContain('Apple Lihei Pro');
+      expect(ruleFont).toContain('Google Sans');
+      expect(matchedRule.style.getPropertyPriority('font-family')).toBe('important');
     });
   });
 

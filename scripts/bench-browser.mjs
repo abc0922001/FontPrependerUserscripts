@@ -637,10 +637,48 @@ async function runSingleSitePass(cdp, site, mode, userscriptCode) {
         expression: `(() => {
           const loaf = typeof window.__fpFlushLoAF === 'function' ? window.__fpFlushLoAF() : (window.__fpLoAF || []);
           const prof = window.__fpProf ? { t: window.__fpProf.t, n: window.__fpProf.n } : null;
+          let inlineFontStyleNodes = 0;
+          const styledEls = document.querySelectorAll('[style]');
+          for (let i = 0; i < styledEls.length; i++) {
+            const ff = styledEls[i].style && styledEls[i].style.fontFamily;
+            if (ff && (ff.includes('Google Sans') || ff.includes('Intel One Mono'))) {
+              inlineFontStyleNodes++;
+            }
+          }
+          const dataFpNodes = document.querySelectorAll('[data-fp]').length;
+          let dataFpRules = 0;
+          if (Array.isArray(document.adoptedStyleSheets)) {
+            for (const s of document.adoptedStyleSheets) {
+              try {
+                for (const r of s.cssRules || []) {
+                  if (typeof r.selectorText === 'string' && r.selectorText.startsWith('[data-fp=')) {
+                    dataFpRules++;
+                  }
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+          const fallbackComputedStyle = document.getElementById('font-prepender-computed-style');
+          if (fallbackComputedStyle && fallbackComputedStyle.sheet) {
+            try {
+              for (const r of fallbackComputedStyle.sheet.cssRules || []) {
+                if (typeof r.selectorText === 'string' && r.selectorText.startsWith('[data-fp=')) {
+                  dataFpRules++;
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
           const domStats = {
-            hasBaseStyle: Boolean(document.getElementById('font-prepender-base-style')),
+            hasBaseStyle: Boolean(document.getElementById('font-prepender-base-style')) || (Array.isArray(document.adoptedStyleSheets) && document.adoptedStyleSheets.length > 0),
             prependedLinkStyles: document.querySelectorAll('style[data-prepended-source]').length,
-            totalNodes: document.getElementsByTagName('*').length
+            totalNodes: document.getElementsByTagName('*').length,
+            inlineFontStyleNodes,
+            dataFpNodes,
+            dataFpRules
           };
           return { loaf, prof, domStats };
         })()`,
@@ -710,6 +748,9 @@ function aggregateRuns(runs) {
     domStats: {
       totalNodes: pick((r) => r.domStats.totalNodes),
       prependedLinkStyles: pick((r) => r.domStats.prependedLinkStyles),
+      inlineFontStyleNodes: pick((r) => r.domStats.inlineFontStyleNodes ?? 0),
+      dataFpNodes: pick((r) => r.domStats.dataFpNodes ?? 0),
+      dataFpRules: pick((r) => r.domStats.dataFpRules ?? 0),
       hasBaseStyle: valid.every((r) => r.domStats.hasBaseStyle)
     }
   };
@@ -809,6 +850,9 @@ async function main() {
         );
         console.log(
           `  LoAF (count / dur / blk)  : Control=${ctrlMed.loaf.count} / ${ctrlMed.loaf.totalDurationMs.toFixed(1)}ms / ${ctrlMed.loaf.totalBlockingMs.toFixed(1)}ms | Treatment=${trtMed.loaf.count} / ${trtMed.loaf.totalDurationMs.toFixed(1)}ms / ${trtMed.loaf.totalBlockingMs.toFixed(1)}ms (fpScript=${trtMed.loaf.fpScriptDurationMs.toFixed(2)}ms)`
+        );
+        console.log(
+          `  DOM Footprint (Treatment) : inlineFontStyle=${trtMed.domStats.inlineFontStyleNodes} | dataFpNodes=${trtMed.domStats.dataFpNodes} | dataFpRules=${trtMed.domStats.dataFpRules} | totalNodes=${trtMed.domStats.totalNodes}`
         );
         if (trtMed.prof) {
           console.log('  window.__fpProf 9 Hotspots (median n / t ms / avg ms):');

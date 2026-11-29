@@ -153,6 +153,12 @@
   let sharedBaseSheet = null;
   let sharedEditorSheet = null;
 
+  // Computed Style 專屬共用樣式表與 data-fp 規則去重表（消除行內 style 屬性污染）
+  let computedOverrideSheet = null;
+  let computedOverrideStyleEl = null;
+  const computedFontRuleMap = new Map();
+  let nextComputedFontId = 1;
+
   // Computed Style 候選節點增量佇列、游標與捲動延遲狀態
   const COMPUTED_CANDIDATE_SELECTOR =
     'h1, h2, h3, h4, h5, h6, [class*="title"], [class*="heading"], [class*="card"] a, [class*="post"] a, main, article, section, header, p, code, pre, [class*="content"], [class*="editor"], time, [class*="date"], [class*="meta"], [class*="author"], [class*="byline"], [class*="time"], [class*="published"]';
@@ -1648,12 +1654,149 @@
   }
 
   /**
+   * 取得或初始化 Computed Style 專屬共用樣式表（優先掛載 Constructable StyleSheet 至 document.adoptedStyleSheets，
+   * 不支援時降級為 <style id="font-prepender-computed-style">）
+   * @returns {CSSStyleSheet|null} 共用樣式表實例
+   */
+  function ensureComputedOverrideSheet() {
+    if (computedOverrideSheet) return computedOverrideSheet;
+    if (typeof document === 'undefined') return null;
+
+    if (
+      typeof CSSStyleSheet === 'function' &&
+      'replaceSync' in CSSStyleSheet.prototype &&
+      'adoptedStyleSheets' in document &&
+      document.adoptedStyleSheets &&
+      typeof document.adoptedStyleSheets[Symbol.iterator] === 'function'
+    ) {
+      try {
+        const sheet = new CSSStyleSheet();
+        processedStyleSheets.add(sheet);
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+        computedOverrideSheet = sheet;
+        return sheet;
+      } catch {
+        // 若不支援或無法寫入 adoptedStyleSheets 則降級至傳統 <style>
+      }
+    }
+
+    let styleEl = computedOverrideStyleEl || (typeof document.getElementById === 'function' ? document.getElementById(COMPUTED_STYLE_ID) : null);
+    if (!styleEl && typeof document.createElement === 'function') {
+      styleEl = document.createElement('style');
+      styleEl.id = COMPUTED_STYLE_ID;
+      const parent = document.head || document.documentElement;
+      if (parent && parent.appendChild) {
+        parent.appendChild(styleEl);
+      }
+    }
+    computedOverrideStyleEl = styleEl;
+    if (styleEl && styleEl.sheet) {
+      processedStyleSheets.add(styleEl.sheet);
+      computedOverrideSheet = styleEl.sheet;
+      return computedOverrideSheet;
+    }
+    return null;
+  }
+
+  /**
+   * 取得或註冊去重後之 data-fp 短整數規則 ID，每種唯一字型鏈僅插一次 [data-fp="<id>"] 規則
+   * @param {string} targetFont 前置完成之目標字型鏈
+   * @returns {string} 短整數 ID 字串
+   */
+  function getOrRegisterComputedFontId(targetFont) {
+    let id = computedFontRuleMap.get(targetFont);
+    if (id !== undefined) return id;
+
+    id = String(nextComputedFontId++);
+    computedFontRuleMap.set(targetFont, id);
+
+    const ruleText = `[data-fp="${id}"] { font-family: ${targetFont} !important; }`;
+    const sheet = ensureComputedOverrideSheet();
+    const prevInternal = isInternalStyleWrite;
+    isInternalStyleWrite = true;
+    try {
+      if (sheet && typeof sheet.insertRule === 'function') {
+        const idx = sheet.cssRules ? sheet.cssRules.length : 0;
+        sheet.insertRule(ruleText, idx);
+      } else if (computedOverrideStyleEl) {
+        computedOverrideStyleEl.appendChild(document.createTextNode(ruleText + '\n'));
+      }
+    } catch {
+      if (computedOverrideStyleEl) {
+        try {
+          computedOverrideStyleEl.appendChild(document.createTextNode(ruleText + '\n'));
+        } catch {
+          // 容錯防禦
+        }
+      }
+    } finally {
+      isInternalStyleWrite = prevInternal;
+    }
+
+    return id;
+  }
+
+  /**
+   * 讀取單一元素之計算字型並判斷是否需透過 data-fp 覆寫（已前置、系統關鍵字或圖示回傳 null）
+   * @param {Element} el 目標 DOM 元素
+   * @returns {string|null} 目標前置字型鏈或 null
+   */
+  function resolveElementComputedTargetFont(el) {
+    const computed = window.getComputedStyle(el);
+    const computedFont = computed ? computed.fontFamily : '';
+    if (!computedFont || CSS_SYSTEM_KEYWORDS_REGEX.test(computedFont)) {
+      return null;
+    }
+
+    const isMono = el.matches ? (
+      el.matches('code, pre, kbd, samp, tt, var, .monospace, .code, .xterm') ||
+      MONO_FONT_REGEX.test(computedFont)
+    ) : false;
+
+    // 優先以 O(1) 前綴檢查是否已前置（含自然繼承自 Root-First 已掛載 data-fp 之 html/body）
+    if (isAlreadyPrepended(computedFont, isMono)) {
+      return null;
+    }
+
+    const idStr = el.id || '';
+    const classStr = el.className && typeof el.className === 'string' ? el.className : '';
+    let selectorHint = '';
+    if ((idStr && ICON_PATTERN_REGEX.test(idStr)) || (classStr && ICON_PATTERN_REGEX.test(classStr))) {
+      selectorHint = (idStr ? `#${idStr}` : '') + (classStr ? `.${classStr.trim().replace(/\s+/g, '.')}` : '');
+    }
+
+    if (isIconFont(selectorHint, computedFont)) {
+      return null;
+    }
+
+    return `${isMono ? MONO_PREPEND_STR : SANS_PREPEND_STR}${computedFont}`;
+  }
+
+  /**
    * 特例二：針對含有跨域樣式表的頁面，在主執行緒空閒時進行計算樣式抽樣修補
-   * 採用「4ms 時間切片 + computedCandidateSet 增量佇列 + 兩階段讀寫分離」，徹底消除重複全頁查詢與 Style Thrashing
+   * 採用「Root-First 繼承剪枝 + 共用樣式表 data-fp 短屬性 + 4ms 時間切片 + 兩階段讀寫分離」
+   * 徹底消除行內 style 屬性污染與 Style Thrashing
    * @param {IdleDeadline} [deadline] 瀏覽器傳入之 IdleDeadline 物件
    */
   function patchComputedStyles(deadline) {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
+    // Root-First 繼承剪枝：先檢查並修補 <html> 與 <body>，立即掛上 data-fp 讓純繼承子孫在後續 Batch Read 自然略過
+    const rootTargets = [document.documentElement, document.body];
+    for (let r = 0; r < rootTargets.length; r++) {
+      const rootEl = rootTargets[r];
+      if (!rootEl || processedElements.has(rootEl)) continue;
+      processedElements.add(rootEl);
+      try {
+        const rootTargetFont = resolveElementComputedTargetFont(rootEl);
+        if (rootTargetFont && typeof rootEl.setAttribute === 'function') {
+          const fpId = getOrRegisterComputedFontId(rootTargetFont);
+          rootEl.setAttribute('data-fp', fpId);
+        }
+      } catch {
+        // 容錯防禦
+      }
+    }
 
     if (pendingCandidateRoots.length > 0) {
       drainPendingCandidateRoots();
@@ -1686,7 +1829,7 @@
     const isSliceMode = Boolean(deadline || isIdlePatchScheduled || isRunningScheduledPatch);
     const sliceStart = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
 
-    // 第一階段（Batch Read）：純讀取 getComputedStyle 並收集待修補節點
+    // 第一階段（Batch Read）：純讀取 getComputedStyle 並收集被外部 CSS 覆寫字型的源頭節點
     while (computedCursor < totalLen) {
       // 僅在排程切片模式下進行時間片預算檢查 (4ms)
       if (isSliceMode) {
@@ -1703,48 +1846,30 @@
       processedElements.add(el);
 
       try {
-        const computed = window.getComputedStyle(el);
-        const computedFont = computed ? computed.fontFamily : '';
-        if (computedFont && !CSS_SYSTEM_KEYWORDS_REGEX.test(computedFont)) {
-          const isMono = el.matches ? (
-            el.matches('code, pre, kbd, samp, tt, var, .monospace, .code, .xterm') ||
-            MONO_FONT_REGEX.test(computedFont)
-          ) : false;
+        const targetFont = resolveElementComputedTargetFont(el);
+        if (targetFont) {
+          pendingWrites.push({ el, targetFont });
 
-          // 優先以 O(1) 前綴檢查是否已前置，命中時提早跳過免除選擇器特徵提取與重複運算
-          if (isAlreadyPrepended(computedFont, isMono)) {
-            continue;
-          }
-
-          const idStr = el.id || '';
-          const classStr = el.className && typeof el.className === 'string' ? el.className : '';
-          let selectorHint = '';
-          if ((idStr && ICON_PATTERN_REGEX.test(idStr)) || (classStr && ICON_PATTERN_REGEX.test(classStr))) {
-            selectorHint = (idStr ? `#${idStr}` : '') + (classStr ? `.${classStr.trim().replace(/\s+/g, '.')}` : '');
-          }
-
-          if (!isIconFont(selectorHint, computedFont)) {
-            const targetFont = `${isMono ? MONO_PREPEND_STR : SANS_PREPEND_STR}${computedFont}`;
-            pendingWrites.push({ el, targetFont });
-
-            // 若父容器為標題或元數據容器且包含 a、span、time 標籤，同步將內部文字節點加入批次寫入佇列（排除內嵌圖示節點與純翻譯標籤）
-            const isContainer = el.matches ? el.matches('h1, h2, h3, h4, h5, h6, [class*="title"], [class*="heading"], [class*="card"], [class*="post"], [class*="meta"], [class*="byline"]') : true;
-            if (isContainer) {
-              const childElements = el.querySelectorAll ? el.querySelectorAll('a, span, time') : null;
-              if (childElements && childElements.length) {
-                for (let c = 0; c < childElements.length; c++) {
-                  const child = childElements[c];
-                  if (child && !processedElements.has(child)) {
-                    if (isTranslationNode(child)) {
-                      continue;
-                    }
-                    processedElements.add(child);
-                    const childId = child.id || '';
-                    const childClass = child.className && typeof child.className === 'string' ? child.className : '';
-                    if ((childId && ICON_PATTERN_REGEX.test(childId)) || (childClass && ICON_PATTERN_REGEX.test(childClass))) {
-                      continue;
-                    }
-                    pendingWrites.push({ el: child, targetFont });
+          // 若父容器為標題或元數據容器且需掛載 data-fp，檢查其 a/span/time 子節點：排除圖示與純翻譯標籤，且僅在計算字型尚未前置時標記
+          const isContainer = el.matches ? el.matches('h1, h2, h3, h4, h5, h6, [class*="title"], [class*="heading"], [class*="card"], [class*="post"], [class*="meta"], [class*="byline"]') : true;
+          if (isContainer) {
+            const childElements = el.querySelectorAll ? el.querySelectorAll('a, span, time') : null;
+            if (childElements && childElements.length) {
+              for (let c = 0; c < childElements.length; c++) {
+                const child = childElements[c];
+                if (child && !processedElements.has(child)) {
+                  if (isTranslationNode(child)) {
+                    continue;
+                  }
+                  processedElements.add(child);
+                  const childId = child.id || '';
+                  const childClass = child.className && typeof child.className === 'string' ? child.className : '';
+                  if ((childId && ICON_PATTERN_REGEX.test(childId)) || (childClass && ICON_PATTERN_REGEX.test(childClass))) {
+                    continue;
+                  }
+                  const childTargetFont = resolveElementComputedTargetFont(child);
+                  if (childTargetFont) {
+                    pendingWrites.push({ el: child, targetFont: childTargetFont });
                   }
                 }
               }
@@ -1756,24 +1881,15 @@
       }
     }
 
-    // 第二階段（Batch Write）：一次性批次寫入所有樣式變更，並排空 MutationObserver 回音避免二次微任務
+    // 第二階段（Batch Write）：去重寫入共用樣式表規則並批次標記 data-fp 短屬性（零行內 style 污染與 MutationObserver 回音）
     const writeLen = pendingWrites.length;
     if (writeLen > 0) {
-      const prevInternal = isInternalStyleWrite;
-      isInternalStyleWrite = true;
-      try {
-        for (let i = 0; i < writeLen; i++) {
-          const item = pendingWrites[i];
-          if (item.el && item.el.style) {
-            item.el.style.setProperty('font-family', item.targetFont, 'important');
-          }
+      for (let i = 0; i < writeLen; i++) {
+        const item = pendingWrites[i];
+        if (item.el && typeof item.el.setAttribute === 'function') {
+          const fpId = getOrRegisterComputedFontId(item.targetFont);
+          item.el.setAttribute('data-fp', fpId);
         }
-        const docObs = rootToObserverMap.get(document);
-        if (docObs && typeof docObs.takeRecords === 'function') {
-          docObs.takeRecords();
-        }
-      } finally {
-        isInternalStyleWrite = prevInternal;
       }
     }
 
@@ -2003,6 +2119,7 @@
           if (typeof origMethod === 'function' && !origMethod._fpHooked) {
             const hookedMethod = function(text, ...rest) {
               if (
+                !isInternalStyleWrite &&
                 typeof text === 'string' &&
                 (text.indexOf('font') !== -1 || text.indexOf('--') !== -1 || /font|family/i.test(text)) &&
                 SHEET_TEXT_FONT_TRIGGER_REGEX.test(text)
@@ -2541,6 +2658,8 @@
       initSharedConstructableStyles,
       getSharedBaseSheet: () => sharedBaseSheet,
       getSharedEditorSheet: () => sharedEditorSheet,
+      getComputedOverrideSheet: () => computedOverrideSheet,
+      computedFontRuleMap,
       getIsInitialized: () => isInitialized,
       init
     };

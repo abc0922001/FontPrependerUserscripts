@@ -1293,4 +1293,106 @@ describe('DOM / CSSOM 與特例整合測試', () => {
     expect(innerStyle.sheet.cssRules[0].style.getPropertyValue('font-family')).toContain('Google Sans');
     expect(innerEl.style.fontFamily).toContain('Google Sans');
   });
+
+  it('33. patchComputedStyles 應執行 Root-First 繼承剪枝並以共用樣式表與 data-fp 去重覆寫，不污染行內 style', () => {
+    // 1. 模擬支援 adoptedStyleSheets 與 Constructable StyleSheet 之環境，驗證優先掛載並加入 processedStyleSheets
+    const adoptedRules = [];
+    function MockConstructableSheet() {
+      this.cssRules = [];
+    }
+    MockConstructableSheet.prototype.replaceSync = function(text) {
+      this._text = text;
+    };
+    MockConstructableSheet.prototype.insertRule = function(rule) {
+      this.cssRules.push({ cssText: rule });
+      adoptedRules.push(rule);
+      return this.cssRules.length - 1;
+    };
+
+    const { window, document, exports } = createEnvironment(
+      `<!DOCTYPE html>
+      <html>
+        <head></head>
+        <body>
+          <main id="main-wrap">
+            <p id="inherited-p">Inherits from body</p>
+            <h2 id="override-h2" class="card-title">
+              <span id="child-inherited">Already inherited span</span>
+              <a id="child-override" href="#">Explicitly styled link</a>
+              <span id="child-icon" class="fa-solid"></span>
+            </h2>
+            <p id="same-override-p">Shares same external font as h2</p>
+            <code id="code-block">const x = 1;</code>
+          </main>
+        </body>
+      </html>`,
+      (win, doc) => {
+        Object.defineProperty(doc, 'readyState', { configurable: true, get: () => 'complete' });
+        doc.adoptedStyleSheets = [];
+      },
+      { sandbox: { CSSStyleSheet: MockConstructableSheet } }
+    );
+
+    // 模擬真實瀏覽器繼承行為：一旦 body 掛載 data-fp，所有純繼承子孫的 getComputedStyle 立即反映前置後字型
+    const bodyEl = document.body;
+    window.getComputedStyle = (el) => {
+      const bodyPrepended = bodyEl.hasAttribute('data-fp');
+      const inheritedBodyFont = bodyPrepended
+        ? `${exports.SANS_PREPEND_STR}"Proxima Nova", sans-serif`
+        : '"Proxima Nova", sans-serif';
+
+      if (el === document.documentElement) {
+        return { fontFamily: exports.BASE_SANS_STACK };
+      }
+      if (el === bodyEl) {
+        return { fontFamily: inheritedBodyFont };
+      }
+      if (el.id === 'override-h2' || el.id === 'same-override-p' || el.id === 'child-override') {
+        return { fontFamily: '"Titillium Web", sans-serif' };
+      }
+      if (el.id === 'code-block') {
+        return { fontFamily: 'Consolas, monospace' };
+      }
+      // main, #inherited-p, #child-inherited 皆純繼承自 body
+      return { fontFamily: inheritedBodyFont };
+    };
+
+    exports.patchComputedStyles();
+
+    // 驗證 Root-First：body 掛上 data-fp，純繼承子孫 main / #inherited-p / #child-inherited 全數剪枝略過
+    expect(bodyEl.getAttribute('data-fp')).toBeTruthy();
+    expect(document.documentElement.hasAttribute('data-fp')).toBe(false);
+    expect(document.getElementById('main-wrap').hasAttribute('data-fp')).toBe(false);
+    expect(document.getElementById('inherited-p').hasAttribute('data-fp')).toBe(false);
+    expect(document.getElementById('child-inherited').hasAttribute('data-fp')).toBe(false);
+
+    // 驗證被外部 CSS 覆寫的源頭節點掛上 data-fp，且相同目標字型共用同一個 ID（零行內 style 污染）
+    const h2 = document.getElementById('override-h2');
+    const sameP = document.getElementById('same-override-p');
+    const childLink = document.getElementById('child-override');
+    const childIcon = document.getElementById('child-icon');
+    const codeEl = document.getElementById('code-block');
+
+    expect(h2.getAttribute('data-fp')).toBeTruthy();
+    expect(sameP.getAttribute('data-fp')).toBe(h2.getAttribute('data-fp'));
+    expect(childLink.getAttribute('data-fp')).toBe(h2.getAttribute('data-fp'));
+    expect(childIcon.hasAttribute('data-fp')).toBe(false);
+    expect(codeEl.getAttribute('data-fp')).toBeTruthy();
+    expect(codeEl.getAttribute('data-fp')).not.toBe(h2.getAttribute('data-fp'));
+
+    expect(bodyEl.getAttribute('style')).toBeNull();
+    expect(h2.getAttribute('style')).toBeNull();
+    expect(codeEl.getAttribute('style')).toBeNull();
+
+    // 驗證 Constructable StyleSheet 已掛載至 document.adoptedStyleSheets、加入 processedStyleSheets 且僅含 3 條去重規則
+    const computedSheet = exports.getComputedOverrideSheet();
+    expect(computedSheet).not.toBeNull();
+    expect(document.adoptedStyleSheets).toContain(computedSheet);
+    expect(exports.processedStyleSheets.has(computedSheet)).toBe(true);
+    expect(exports.computedFontRuleMap.size).toBe(3);
+    expect(adoptedRules.length).toBe(3);
+    expect(adoptedRules.some((r) => r.includes('Proxima Nova') && r.includes('!important'))).toBe(true);
+    expect(adoptedRules.some((r) => r.includes('Titillium Web') && r.includes('!important'))).toBe(true);
+    expect(adoptedRules.some((r) => r.includes('Intel One Mono') && r.includes('Consolas') && r.includes('!important'))).toBe(true);
+  });
 });
