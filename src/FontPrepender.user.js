@@ -58,14 +58,14 @@
   // 等寬字型關鍵字（ui-monospace 因連字號邊界已由 \bmonospace\b 完整涵蓋）
   const MONO_FONT_REGEX = /\b(?:monospace|consolas|monaco|menlo|courier|fira\s*code|jetbrains\s*mono|source\s*code\s*pro|sfmono-regular|cascadia|inconsolata|ubuntu\s*mono|roboto\s*mono)\b/i;
 
-  // 排除圖示與特殊字型特徵（精簡已由無錨點 icon / symbol 完全涵蓋之冗餘子分支，加速正規表示式自動機）
-  const ICON_PATTERN_REGEX = /icon|fa-|fontawesome|(?:^|[\s.#,>+~[:])fa[srbltd]?(?=$|[\s.#,>+~[:\]])|lucide|ri-|tabler|ti-|lumi|glyph|symbol|feather|icomoon|fontello|entypo|flowplayer/i;
+  // 排除圖示與特殊字型特徵（對 fa-/ri-/ti- 與 fa[srbltd]? 套用選擇器邊界斷言，避免誤殺 .multi-*、.noti-*、.safari-*、.sofa-*）
+  const ICON_PATTERN_REGEX = /icon|fontawesome|(?:^|[\s.#,>+~[:="'])(?:fa|ri|ti)-|(?:^|[\s.#,>+~[:])fa[srbltd]?(?=$|[\s.#,>+~[:\]])|lucide|tabler|lumi|glyph|symbol|feather|icomoon|fontello|entypo|flowplayer/i;
 
-  // 字型家族字串專用圖示特徵正則（不含選擇器組合子與正向前瞻，大幅加速字型名稱冷解析）
-  const ICON_FONT_FAMILY_REGEX = /icon|fa-|fontawesome|\bfa[srbltd]?\b|lucide|ri-|tabler|ti-|lumi|glyph|symbol|feather|icomoon|fontello|entypo|flowplayer/i;
+  // 字型家族字串專用圖示特徵正則（對 fa-/ri-/ti- 與 fa[srbltd]? 套用字詞邊界，避免誤殺 Calibri-Bold、Safari-UI 等字型名）
+  const ICON_FONT_FAMILY_REGEX = /icon|fontawesome|\b(?:fa|ri|ti)-|\bfa[srbltd]?\b|lucide|tabler|lumi|glyph|symbol|feather|icomoon|fontello|entypo|flowplayer/i;
 
-  // 具體標準正文與中文字型特徵（依網頁出現頻率排序，優先命中常見西文與系統字型）
-  const SPECIFIC_TEXT_FONT_REGEX = /arial|helvetica|roboto|system-ui|-apple-system|blinkmacsystemfont|segoe\s*ui|noto\s*sans|pingfang|microsoft\s*jhenghei|heiti|apple\s*lihei|ubuntu|cantarell|meiryo/i;
+  // 具體標準正文與中文字型特徵（依網頁出現頻率排序，涵蓋常見中英文系統與 Web 字型）
+  const SPECIFIC_TEXT_FONT_REGEX = /arial|helvetica|roboto|system-ui|-apple-system|blinkmacsystemfont|segoe\s*ui|noto[\s-]*sans|noto[\s-]*serif|source[\s-]*han|pingfang|microsoft\s*jhenghei|微軟正黑體|思源黑體|蘋方|微軟雅黑|heiti|apple\s*lihei|\binter\b|open[\s-]*sans|\blato\b|\bgeorgia\b|titillium[\s-]*web|proxima[\s-]*nova|ubuntu|cantarell|meiryo/i;
 
   // CSS 保留系統關鍵字
   const CSS_SYSTEM_KEYWORDS_REGEX = /^(?:inherit|initial|unset|revert|revert-layer)$/i;

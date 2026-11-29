@@ -122,10 +122,42 @@ describe('字型堆疊解析與前置引擎 (Font Stack Parser & Prepender)', ()
       expect(prependFontFamily('sans-serif', '.fal')).toBe('sans-serif');
     });
 
-    it('不應誤將含有 fa 開頭之常規英文單字判定為圖示', () => {
+    it('不應誤將含有 fa/ri/ti 子字串之常規英文選擇器或字型名稱判定為圖示', () => {
       expect(prependFontFamily('sans-serif', '.fade')).toContain('Google Sans');
       expect(prependFontFamily('sans-serif', '.family-text')).toContain('Google Sans');
       expect(prependFontFamily('sans-serif', '.fast-loading')).toContain('Google Sans');
+      expect(prependFontFamily('sans-serif', '.multi-column')).toBe(`${SANS_PREPEND_STR}sans-serif`);
+      expect(prependFontFamily('sans-serif', '.noti-card')).toBe(`${SANS_PREPEND_STR}sans-serif`);
+      expect(prependFontFamily('sans-serif', '.safari-fix')).toBe(`${SANS_PREPEND_STR}sans-serif`);
+      expect(prependFontFamily('sans-serif', '.sofa-banner')).toBe(`${SANS_PREPEND_STR}sans-serif`);
+      expect(prependFontFamily('"Calibri-Bold", sans-serif')).toBe(`${SANS_PREPEND_STR}"Calibri-Bold", sans-serif`);
+
+      // 圖示前綴選擇器仍須受保護
+      expect(prependFontFamily('sans-serif', '.fa-solid')).toBe('sans-serif');
+      expect(prependFontFamily('sans-serif', '.ri-home')).toBe('sans-serif');
+      expect(prependFontFamily('sans-serif', '.ti-check')).toBe('sans-serif');
+      expect(prependFontFamily('sans-serif', '.icon-search')).toBe('sans-serif');
+    });
+
+    it('主流中英文正文字型在圖示特徵選擇器下仍應正確識別為正文字型並前置', () => {
+      const textFonts = [
+        '"微軟正黑體", sans-serif',
+        '"思源黑體", sans-serif',
+        '"蘋方-繁", sans-serif',
+        '"微軟雅黑", sans-serif',
+        '"Noto Serif TC", serif',
+        '"Source Han Sans TC", sans-serif',
+        'Inter, sans-serif',
+        '"Open Sans", sans-serif',
+        'Lato, sans-serif',
+        'Georgia, serif',
+        '"Titillium Web", sans-serif',
+        '"Proxima Nova", sans-serif'
+      ];
+      for (const font of textFonts) {
+        expect(isIconFont('.icon-label', font)).toBe(false);
+        expect(prependFontFamily(font, '.icon-label')).toBe(`${SANS_PREPEND_STR}${font}`);
+      }
     });
 
     it('命中 Material Icons、Codicon、IcoMoon 等圖示庫字型應原樣保留', () => {
