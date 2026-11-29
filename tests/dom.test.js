@@ -1161,4 +1161,136 @@ describe('DOM / CSSOM 與特例整合測試', () => {
     expect(capturedReplaced[0]).toContain(`font-family: ${exports.SANS_PREPEND_STR}Roboto, sans-serif`);
     expect(capturedReplaced[1]).toContain(`font: italic 1rem/1.5 ${exports.SANS_PREPEND_STR}Lato, sans-serif`);
   });
+
+  it('30. 應支援 <link> 由 preload 切回 stylesheet 與 media="print" 切回 all 的延遲樣式表掃描', async () => {
+    const { document, exports } = createEnvironment(
+      '<!DOCTYPE html><html><head></head><body></body></html>',
+      (win, doc) => {
+        Object.defineProperty(doc, 'readyState', { configurable: true, get: () => 'complete' });
+      }
+    );
+
+    // 1. media="print" 初期不應被快取或掃描，切回 media="all" 後應自動補掃
+    let printFont = 'Arial, sans-serif';
+    const printRule = {
+      type: 1,
+      selectorText: '.deferred-print',
+      style: {
+        get fontFamily() { return printFont; },
+        getPropertyValue: (p) => (p === 'font-family' ? printFont : ''),
+        getPropertyPriority: () => '',
+        setProperty: (p, v) => { if (p === 'font-family') printFont = v; },
+        length: 1
+      }
+    };
+    const printLink = document.createElement('link');
+    printLink.rel = 'stylesheet';
+    printLink.media = 'print';
+    const mockPrintSheet = {
+      ownerNode: printLink,
+      media: { get mediaText() { return printLink.media; } },
+      cssRules: [printRule]
+    };
+    Object.defineProperty(printLink, 'sheet', { configurable: true, get: () => mockPrintSheet });
+    document.head.appendChild(printLink);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(printFont).toBe('Arial, sans-serif');
+    expect(exports.processedStyleSheets.has(mockPrintSheet)).toBe(false);
+
+    // 模擬 onload="this.media='all'"
+    printLink.setAttribute('media', 'all');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(printFont).toContain('Google Sans');
+    expect(exports.processedStyleSheets.has(mockPrintSheet)).toBe(true);
+
+    // 2. rel="preload" as="style" 切回 rel="stylesheet" 時應自動掃描
+    let preloadFont = 'Georgia, serif';
+    const preloadRule = {
+      type: 1,
+      selectorText: '.deferred-preload',
+      style: {
+        get fontFamily() { return preloadFont; },
+        getPropertyValue: (p) => (p === 'font-family' ? preloadFont : ''),
+        getPropertyPriority: () => '',
+        setProperty: (p, v) => { if (p === 'font-family') preloadFont = v; },
+        length: 1
+      }
+    };
+    const preloadLink = document.createElement('link');
+    preloadLink.setAttribute('rel', 'preload');
+    preloadLink.setAttribute('as', 'style');
+    const mockPreloadSheet = {
+      ownerNode: preloadLink,
+      media: { mediaText: 'all' },
+      cssRules: [preloadRule]
+    };
+    Object.defineProperty(preloadLink, 'sheet', {
+      configurable: true,
+      get: () => (preloadLink.rel === 'stylesheet' ? mockPreloadSheet : null)
+    });
+    document.head.appendChild(preloadLink);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(preloadFont).toBe('Georgia, serif');
+
+    preloadLink.setAttribute('rel', 'stylesheet');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(preloadFont).toContain('Google Sans');
+  });
+
+  it('31. 既有外部 <style> 透過文字子節點更新（textContent / appendChild TextNode）時應重掃並排除自身注入樣式', async () => {
+    const { document, exports } = createEnvironment(
+      '<!DOCTYPE html><html><head><style id="ext-style"></style></head><body></body></html>',
+      (win, doc) => {
+        Object.defineProperty(doc, 'readyState', { configurable: true, get: () => 'complete' });
+      }
+    );
+
+    const extStyle = document.getElementById('ext-style');
+    // 初期為空內容已被標記為已處理
+    expect(exports.processedStyleSheets.has(extStyle.sheet)).toBe(true);
+
+    // 1. 透過 appendChild(TextNode) 新增規則
+    extStyle.appendChild(document.createTextNode('.live-rule { font-family: Helvetica, sans-serif; }'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(extStyle.sheet.cssRules[0].style.getPropertyValue('font-family')).toContain('Google Sans');
+
+    // 2. 透過 textContent 覆寫新規則
+    extStyle.textContent = '.updated-rule { font-family: "Fira Code", monospace; }';
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(extStyle.sheet.cssRules[0].style.getPropertyValue('font-family')).toContain('Intel One Mono');
+  });
+
+  it('32. 應支援 Closed Shadow DOM（attachShadow({ mode: "closed" })）注入基礎樣式與動態監聽', async () => {
+    const { document } = createEnvironment(
+      '<!DOCTYPE html><html><head></head><body><div id="closed-host"></div></body></html>',
+      (win, doc) => {
+        Object.defineProperty(doc, 'readyState', { configurable: true, get: () => 'complete' });
+      }
+    );
+
+    const host = document.getElementById('closed-host');
+    const closedShadow = host.attachShadow({ mode: 'closed' });
+    expect(host.shadowRoot).toBeNull();
+
+    // 驗證基礎降級樣式已透過 adoptedStyleSheets 或 <style> 注入
+    const hasBaseStyle =
+      Boolean(closedShadow.querySelector('#font-prepender-base-style')) ||
+      (Array.isArray(closedShadow.adoptedStyleSheets) && closedShadow.adoptedStyleSheets.length > 0);
+    expect(hasBaseStyle).toBe(true);
+
+    // 驗證動態加入 closed ShadowRoot 的樣式表與行內樣式皆被自動前置
+    const innerStyle = document.createElement('style');
+    innerStyle.textContent = '.secret-text { font-family: Roboto, sans-serif; }';
+    closedShadow.appendChild(innerStyle);
+
+    const innerEl = document.createElement('p');
+    innerEl.setAttribute('style', 'font-family: Georgia, serif;');
+    closedShadow.appendChild(innerEl);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(innerStyle.sheet.cssRules[0].style.getPropertyValue('font-family')).toContain('Google Sans');
+    expect(innerEl.style.fontFamily).toContain('Google Sans');
+  });
 });

@@ -50,6 +50,7 @@
   // 樣式元素識別 ID
   const BASE_STYLE_ID = 'font-prepender-base-style';
   const EDITOR_STYLE_ID = 'font-prepender-editor-style';
+  const COMPUTED_STYLE_ID = 'font-prepender-computed-style';
 
   // --- 規則判斷正則表達式 ---
   // 等寬選擇器特徵
@@ -1082,9 +1083,18 @@
     }
 
     const owner = sheet.ownerNode;
-    // 自身樣式表防護：若為腳本自身注入的基礎樣式或編輯器樣式，直接加入已處理集合並跳過
-    if (owner && (owner.id === BASE_STYLE_ID || owner.id === EDITOR_STYLE_ID)) {
+    // 自身樣式表防護：若為腳本自身注入的基礎樣式、編輯器樣式或計算樣式覆寫表，直接加入已處理集合並跳過
+    if (owner && isOwnManagedStyleNode(owner)) {
       processedStyleSheets.add(sheet);
+      return;
+    }
+
+    // 列印專用樣式表不影響螢幕排版：不論同源或跨域皆直接略過且不加入 processedStyleSheets，
+    // 確保 media="print" 切回 all/screen 時可正常掃描（且不誤觸發 CORS fetch 與 hasCorsSheets）
+    const mediaText = sheet.media && typeof sheet.media.mediaText === 'string'
+      ? sheet.media.mediaText.trim().toLowerCase()
+      : (owner && typeof owner.getAttribute === 'function' ? (owner.getAttribute('media') || '').trim().toLowerCase() : '');
+    if (mediaText === 'print') {
       return;
     }
 
@@ -1103,11 +1113,6 @@
     if (!rules) {
       // 特例二：跨域樣式表存取拋出 SecurityError
       processedStyleSheets.add(sheet);
-
-      // 列印專用樣式表不影響螢幕排版，直接短路略過
-      if (sheet.media && typeof sheet.media.mediaText === 'string' && sheet.media.mediaText.trim().toLowerCase() === 'print') {
-        return;
-      }
 
       const href = sheet.href;
       const UrlCtor = typeof URL === 'function'
@@ -1870,7 +1875,7 @@
     const originalAttachShadow = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function(initOptions) {
       const shadowRoot = originalAttachShadow.call(this, initOptions);
-      if (shadowRoot && initOptions && initOptions.mode === 'open') {
+      if (shadowRoot) {
         processShadowRoot(shadowRoot);
       }
       return shadowRoot;
@@ -2021,6 +2026,36 @@
   }
 
   /**
+   * 判斷是否為 FontPrepender 自身注入與維護之 <style> 節點（避免重複重掃或自觸發迴圈）
+   * @param {Element|null} node 目標節點
+   * @returns {boolean}
+   */
+  function isOwnManagedStyleNode(node) {
+    if (!node) return false;
+    const id = node.id;
+    if (id === BASE_STYLE_ID || id === EDITOR_STYLE_ID || id === COMPUTED_STYLE_ID) return true;
+    return typeof node.hasAttribute === 'function' && node.hasAttribute('data-prepended-source');
+  }
+
+  /**
+   * 去重重掃文字子節點遭異動之既有外部 <style> 節點
+   * @param {Set<Element>} styleSet 待重掃之 <style> 元素集合
+   * @returns {boolean} 是否需於批次尾端補掃全頁樣式表
+   */
+  function rescanMutatedStyleElements(styleSet) {
+    let needsFallbackScan = false;
+    styleSet.forEach((styleEl) => {
+      if (styleEl.sheet) {
+        processedStyleSheets.delete(styleEl.sheet);
+        processStyleSheet(styleEl.sheet);
+      } else {
+        needsFallbackScan = true;
+      }
+    });
+    return needsFallbackScan;
+  }
+
+  /**
    * 處理動態新增之 <style> 或 <link rel="stylesheet"> 節點（供 Phase 1 與 Phase 2 共用）
    * @param {Element} node 樣式或連結元素
    * @param {boolean} [deferLink=false] 是否將外部樣式表交由優先級分片佇列處理
@@ -2029,13 +2064,14 @@
   function handleAddedStyleOrLinkNode(node, deferLink = false) {
     const tagName = node.tagName;
     if (tagName === 'STYLE' || tagName === 'style') {
+      if (isOwnManagedStyleNode(node)) return false;
       if (node.sheet) {
         processStyleSheet(node.sheet);
         return false;
       }
       return true;
     }
-    if ((tagName === 'LINK' || tagName === 'link') && node.rel === 'stylesheet') {
+    if ((tagName === 'LINK' || tagName === 'link') && typeof node.rel === 'string' && node.rel.toLowerCase() === 'stylesheet') {
       if (node.sheet) {
         if (deferLink) enqueueStyleSheetForBatch(node.sheet, 'user-visible');
         else processStyleSheet(node.sheet);
@@ -2064,6 +2100,8 @@
       let hasNewComputedCandidates = false;
       let didMutateStyle = false;
       let modifiedStyleTargets = null;
+      let modifiedLinkTargets = null;
+      let mutatedStyleElements = null;
       let containerSet = null;
 
       const prevInternal = isInternalStyleWrite;
@@ -2073,16 +2111,31 @@
         const mutLen = mutations.length;
         let totalAddedCount = 0;
 
-        // 第一趟：收集屬性變更，並僅針對具子元素之容器節點建立祖先去重集合（免除複製 5,000 筆 rawAddedElements 陣列）
+        // 第一趟：收集屬性變更（style 及 <link> 的 rel/media 切換）與既有 <style> 文字異動，並為具子元素容器建立祖先去重集合
         for (let i = 0; i < mutLen; i++) {
           const mutation = mutations[i];
-          if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
+          if (mutation.type === 'attributes') {
+            const attrName = mutation.attributeName;
             const targetEl = mutation.target;
-            if (!prevInternal && targetEl && !isTranslationNode(targetEl)) {
-              if (!modifiedStyleTargets) modifiedStyleTargets = new Set();
-              modifiedStyleTargets.add(targetEl);
+            if (attrName === 'style') {
+              if (!prevInternal && targetEl && !isTranslationNode(targetEl)) {
+                if (!modifiedStyleTargets) modifiedStyleTargets = new Set();
+                modifiedStyleTargets.add(targetEl);
+              }
+            } else if (targetEl && (targetEl.tagName === 'LINK' || targetEl.tagName === 'link')) {
+              if (!modifiedLinkTargets) modifiedLinkTargets = new Set();
+              modifiedLinkTargets.add(targetEl);
             }
           } else if (mutation.type === 'childList') {
+            const mutTarget = mutation.target;
+            if (
+              mutTarget &&
+              (mutTarget.tagName === 'STYLE' || mutTarget.tagName === 'style') &&
+              !isOwnManagedStyleNode(mutTarget)
+            ) {
+              if (!mutatedStyleElements) mutatedStyleElements = new Set();
+              mutatedStyleElements.add(mutTarget);
+            }
             const added = mutation.addedNodes;
             const addedLen = added.length;
             totalAddedCount += addedLen;
@@ -2103,6 +2156,14 @@
               didMutateStyle = true;
             }
           });
+        }
+        if (modifiedLinkTargets) {
+          modifiedLinkTargets.forEach((linkEl) => {
+            handleAddedStyleOrLinkNode(linkEl, true);
+          });
+        }
+        if (mutatedStyleElements && rescanMutatedStyleElements(mutatedStyleElements)) {
+          shouldScanStylesheets = true;
         }
 
         // 第二趟：直接原地走訪 addedNodes，並將祖先去重自每個節點提升至每個 MutationRecord (O(R*D))
@@ -2226,7 +2287,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['style']
+      attributeFilter: ['style', 'rel', 'media']
     });
   }
 
@@ -2254,14 +2315,37 @@
       return;
     }
 
-    // 第一階段（Phase 1）：HTML 串流解析期輕量 <head> 專用監聽器（零 <body> 子樹與屬性監聽開銷）
+    // 第一階段（Phase 1）：HTML 串流解析期輕量 <head> 專用監聽器（零 <body> 子樹監聽開銷，涵蓋 <link> rel/media 切換與 <style> 內容更新）
     let observedHead = null;
+    const headObserveOpts = { childList: true, subtree: true, attributes: true, attributeFilter: ['rel', 'media'] };
     const phase1Observer = new MutationObserver((mutations) => {
       let shouldScanStylesheets = false;
+      let mutatedStyleElements = null;
+      let modifiedLinkTargets = null;
       const mutLen = mutations.length;
 
       for (let i = 0; i < mutLen; i++) {
-        const added = mutations[i].addedNodes;
+        const mutation = mutations[i];
+        if (mutation.type === 'attributes') {
+          const targetEl = mutation.target;
+          if (targetEl && (targetEl.tagName === 'LINK' || targetEl.tagName === 'link')) {
+            if (!modifiedLinkTargets) modifiedLinkTargets = new Set();
+            modifiedLinkTargets.add(targetEl);
+          }
+          continue;
+        }
+
+        const mutTarget = mutation.target;
+        if (
+          mutTarget &&
+          (mutTarget.tagName === 'STYLE' || mutTarget.tagName === 'style') &&
+          !isOwnManagedStyleNode(mutTarget)
+        ) {
+          if (!mutatedStyleElements) mutatedStyleElements = new Set();
+          mutatedStyleElements.add(mutTarget);
+        }
+
+        const added = mutation.addedNodes;
         const addedLen = added.length;
         for (let j = 0; j < addedLen; j++) {
           const node = added[j];
@@ -2271,7 +2355,7 @@
           if (tagName === 'HEAD' || tagName === 'head') {
             if (node !== observedHead) {
               observedHead = node;
-              phase1Observer.observe(node, { childList: true, subtree: true });
+              phase1Observer.observe(node, headObserveOpts);
             }
             if (node.firstElementChild && typeof node.querySelectorAll === 'function') {
               try {
@@ -2291,6 +2375,14 @@
         }
       }
 
+      if (modifiedLinkTargets) {
+        modifiedLinkTargets.forEach((linkEl) => {
+          handleAddedStyleOrLinkNode(linkEl, true);
+        });
+      }
+      if (mutatedStyleElements && rescanMutatedStyleElements(mutatedStyleElements)) {
+        shouldScanStylesheets = true;
+      }
       if (shouldScanStylesheets) {
         scanAndPatchStyleSheets(targetDoc);
       }
@@ -2299,10 +2391,10 @@
     // 非遞迴監聽 <html> 直接子節點（捕捉極早期 <head> 建立與直接附加至 documentElement 之樣式，不觸及 <body> 內部）
     phase1Observer.observe(targetNode, { childList: true, subtree: false });
 
-    // 若 <head> 已存在，立即監聽 <head> 內部樣式表串流插入
+    // 若 <head> 已存在，立即監聽 <head> 內部樣式表串流插入與 <link> 屬性切換
     if (targetDoc.head) {
       observedHead = targetDoc.head;
-      phase1Observer.observe(observedHead, { childList: true, subtree: true });
+      phase1Observer.observe(observedHead, headObserveOpts);
     }
 
     // DOMContentLoaded 階段切換：先卸載 Phase 1、完成一次性行內樣式與 Shadow DOM 補齊，將大批量 CSSOM 交由優先級分片排程執行
