@@ -2,7 +2,7 @@
 // @name         Font Prepender - 自訂網頁與程式碼首選字型
 // @name:zh-TW   Font Prepender - 自訂網頁與程式碼首選字型
 // @namespace    https://greasyfork.org/zh-TW/users/1237813-abc0922001
-// @version      1.2.0
+// @version      1.2.1
 // @description  將 Google Sans、Noto Sans CJK TC 與 Intel One Mono、Noto Sans Mono CJK TC 前置於網頁字型清單最前方，不破壞原始排版與圖示字型
 // @description:zh-TW 將 Google Sans、Noto Sans CJK TC 與 Intel One Mono、Noto Sans Mono CJK TC 前置於網頁字型清單最前方，不破壞原始排版與圖示字型
 // @author       abc0922001
@@ -80,8 +80,12 @@
 
   // CSS 字型自訂變數特徵（涵蓋 --font-sans 前綴、--code-font 後綴與 --body-font-family 中綴命名）
   const CSS_VAR_FONT_REGEX = /^--.*(?:font|family)/i;
-  // 非字型家族之排版自訂變數（排除 size/weight/style/display/stretch/variant/feature/kerning/smoothing）
-  const NON_FAMILY_FONT_VAR_REGEX = /(?:^|-)font-(?:size|weight|style|display|stretch|variant|feature|kerning|smoothing)(?=$|[-_])/i;
+  // 非字型家族之排版或色彩自訂變數（同時涵蓋連字號、底線、駝峰與編號色彩命名，如 --fontSize、--fontWeight、--font1、--font-hover）
+  const NON_FAMILY_FONT_VAR_REGEX = /(?:^|[-_a-z0-9])font[-_]?(?:size|weight|style|display|stretch|variant|feature|kerning|smoothing|scale|height|line|letter|spacing|color|colour|hover|active|focus|disabled|opacity|shadow|align|indent|decor|synthesis|optical|palette|variation|ratio|factor|width|url|src|path|\d+)/i;
+  // 明顯非 font-family 的 CSS 變數值（純數字/長度/百分比、色彩值、數學/圖片函式與單一非字型關鍵字）
+  const NON_FONT_FAMILY_VAR_VALUE_REGEX = /^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ex|ch|lh|rlh|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|pt|pc|in|cm|mm|q|cap|ic|deg|rad|grad|turn|ms|s|fr)?|#[0-9a-f]{3,8}|(?:calc|clamp|min|max|rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|url|linear-gradient|radial-gradient)\([\s\S]*\)|normal|bold|bolder|lighter|italic|oblique|small-caps|none|auto|swap|block|fallback|optional|antialiased|grayscale|subpixel-antialiased|transparent|currentcolor|underline|overline|line-through|uppercase|lowercase|capitalize)$/i;
+  // 單一 var(--ref) 參考值擷取（用於過濾 --*-font: var(--text1) 等色彩別名變數）
+  const PURE_VAR_REF_REGEX = /^var\(\s*(--[\w-]+)\s*(?:,[\s\S]*)?\)$/i;
 
   // 非文本節點子樹剪枝特徵（跳過完全不包含排版文本之大型節點）
   const PRUNE_TAG_REGEX = /^(?:SCRIPT|STYLE|SVG|PATH|NOSCRIPT|IFRAME|CANVAS|VIDEO|AUDIO|HEAD|META|LINK)$/i;
@@ -281,6 +285,44 @@
    */
   function isFontFamilyVarDecl(propName) {
     return CSS_VAR_FONT_REGEX.test(propName) && !NON_FAMILY_FONT_VAR_REGEX.test(propName);
+  }
+
+  /**
+   * 驗證並前置字型家族 CSS 自訂變數值（雙重護欄：變數名稱過濾 + 數值語意過濾）
+   * 若變數名稱非字型家族（如 --fontSize、--fontWeight、--font1）或值為長度、色彩、關鍵字、非字型別名，回傳 null
+   * @param {string} propName 自訂屬性名稱（含 -- 前綴）
+   * @param {string} rawVal 原始變數值
+   * @returns {string|null} 前置後之新值，無需改寫或應跳過時回傳 null
+   */
+  function rewriteFontFamilyVarValue(propName, rawVal) {
+    if (!propName || !rawVal || !isFontFamilyVarDecl(propName)) return null;
+    const trimmed = rawVal.trim();
+    if (
+      !trimmed ||
+      CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed) ||
+      NON_FONT_FAMILY_VAR_VALUE_REGEX.test(trimmed) ||
+      isIconFont(propName, trimmed)
+    ) {
+      return null;
+    }
+
+    // 若變數值本身為 CSS font 簡寫（如 --body-font: 14px/1.5 Arial, sans-serif），僅改寫字型家族區段避免破壞語法
+    const shorthand = splitFontShorthand(trimmed);
+    if (shorthand) {
+      const prependedFamily = prependFontFamily(shorthand.family, '');
+      if (!prependedFamily || prependedFamily === shorthand.family) return null;
+      return shorthand.prefix + prependedFamily;
+    }
+
+    // 若變數值為單一 var(--ref) 且宣告名稱未顯式包含 family，要求被參照變數亦為字型家族變數（過濾 --*-font: var(--text1) 等色彩別名）
+    const varRefMatch = PURE_VAR_REF_REGEX.exec(trimmed);
+    if (varRefMatch && !/family/i.test(propName) && !isFontFamilyVarDecl(varRefMatch[1])) {
+      return null;
+    }
+
+    const isMonoVar = /mono|code/i.test(propName) || isMonospace('', trimmed, false);
+    if (isAlreadyPrepended(trimmed, isMonoVar)) return null;
+    return (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
   }
 
   /**
@@ -782,16 +824,13 @@
           const { shouldSkip } = inspectContext();
           if (!shouldSkip) {
             const rawVal = cssText.slice(declValStart, declValEnd);
-            if (!CSS_SYSTEM_KEYWORDS_REGEX.test(rawVal) && !isIconFont(propName, rawVal)) {
-              const isMonoVar = /mono|code/i.test(propName) || isMonospace('', rawVal, false);
-              if (!isAlreadyPrepended(rawVal, isMonoVar)) {
-                const prependedVar = (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + rawVal;
-                if (extractOnly) {
-                  emitBlock(propName + ':' + prependedVar + (declImportant ? '!important;' : ';'));
-                } else {
-                  out += cssText.slice(lastPos, varIdx) + propName + ': ' + prependedVar + (declImportant ? ' !important' : '');
-                  lastPos = declEnd;
-                }
+            const prependedVar = rewriteFontFamilyVarValue(propName, rawVal);
+            if (prependedVar) {
+              if (extractOnly) {
+                emitBlock(propName + ':' + prependedVar + (declImportant ? '!important;' : ';'));
+              } else {
+                out += cssText.slice(lastPos, varIdx) + propName + ': ' + prependedVar + (declImportant ? ' !important' : '');
+                lastPos = declEnd;
               }
             }
           }
@@ -1026,14 +1065,10 @@
                 const propName = style[p];
                 if (propName && propName.charCodeAt(0) === 45 && propName.charCodeAt(1) === 45 && isFontFamilyVarDecl(propName)) {
                   const varVal = style.getPropertyValue(propName);
-                  if (varVal && !CSS_SYSTEM_KEYWORDS_REGEX.test(varVal.trim())) {
-                    const isMonoVar = /mono|code/i.test(propName) || isMonospace('', varVal, false);
-                    if (!isAlreadyPrepended(varVal, isMonoVar)) {
-                      const prependStr = isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR;
-                      const newVarVal = `${prependStr}${varVal.trim()}`;
-                      const varPriority = style.getPropertyPriority(propName);
-                      style.setProperty(propName, newVarVal, varPriority);
-                    }
+                  const newVarVal = rewriteFontFamilyVarValue(propName, varVal);
+                  if (newVarVal) {
+                    const varPriority = style.getPropertyPriority(propName);
+                    style.setProperty(propName, newVarVal, varPriority);
                   }
                 }
               }
@@ -1490,12 +1525,8 @@
         if (!propName || propName.charCodeAt(0) !== 45 || propName.charCodeAt(1) !== 45) continue;
         if (!isFontFamilyVarDecl(propName)) continue;
         const varVal = style.getPropertyValue(propName);
-        if (!varVal) continue;
-        const trimmed = varVal.trim();
-        if (!trimmed || CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed) || isIconFont(propName, trimmed)) continue;
-        const isMonoVar = /mono|code/i.test(propName) || isMonospace('', trimmed, false);
-        if (isAlreadyPrepended(trimmed, isMonoVar)) continue;
-        const newVarVal = (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
+        const newVarVal = rewriteFontFamilyVarValue(propName, varVal);
+        if (!newVarVal) continue;
         const priority = style.getPropertyPriority(propName);
         if (isInternalStyleWrite) {
           style.setProperty(propName, newVarVal, priority);
@@ -2048,13 +2079,8 @@
                 const rewritten = rewriteFontShorthand(val, selectorContext);
                 if (rewritten) val = rewritten;
               } else if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45 && isFontFamilyVarDecl(prop)) {
-                const trimmed = val.trim();
-                if (trimmed && !CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed) && !isIconFont(prop, trimmed)) {
-                  const isMonoVar = /mono|code/i.test(prop) || isMonospace('', trimmed, false);
-                  if (!isAlreadyPrepended(trimmed, isMonoVar)) {
-                    val = (isMonoVar ? MONO_PREPEND_STR : SANS_PREPEND_STR) + trimmed;
-                  }
-                }
+                const newVarVal = rewriteFontFamilyVarValue(prop, val);
+                if (newVarVal) val = newVarVal;
               }
             }
             return origSetProperty.call(this, prop, val, priority);

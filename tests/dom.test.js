@@ -1144,6 +1144,14 @@ describe('DOM / CSSOM 與特例整合測試', () => {
     dyn.style.setProperty('--font-weight', '700');
     expect(dyn.style.getPropertyValue('--font-weight').trim()).toBe('700');
 
+    // Bilibili 彈幕駝峰變數防回歸：--fontSize / --fontWeight 不得被前置，--fontFamily 應正常前置
+    dyn.style.setProperty('--fontSize', '18.5745px');
+    dyn.style.setProperty('--fontWeight', 'bold');
+    dyn.style.setProperty('--fontFamily', 'SimHei, sans-serif');
+    expect(dyn.style.getPropertyValue('--fontSize').trim()).toBe('18.5745px');
+    expect(dyn.style.getPropertyValue('--fontWeight').trim()).toBe('bold');
+    expect(dyn.style.getPropertyValue('--fontFamily')).toContain('Google Sans');
+
     const menuEl = document.createElement('button');
     menuEl.style.setProperty('font', 'menu');
     expect(menuEl.style.fontFamily).not.toContain('Google Sans');

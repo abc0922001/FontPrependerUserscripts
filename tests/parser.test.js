@@ -289,9 +289,19 @@ describe('字型堆疊解析與前置引擎 (Font Stack Parser & Prepender)', ()
       expect(out).toContain(`:root{--heading-font-family:${SANS_PREPEND_STR}Georgia,serif;}`);
     });
 
-    it('應排除字級、字重等非字型家族排版變數，避免破壞數值語意', () => {
-      const css = ':root{--font-size:16px;--font-size-lg:1.25rem;--font-weight:700;--font-style:italic;--font-stretch:condensed;--font-variant:small-caps;--font-feature-settings:"liga" 1;--font-kerning:normal;--font-smoothing:antialiased;--font-display:swap;--font-display-fallback:fallback;--heading-font-weight:600}';
+    it('應排除字級、字重等非字型家族排版變數（含駝峰與色彩別名），避免破壞數值語意', () => {
+      const css = [
+        ':root{--font-size:16px;--font-size-lg:1.25rem;--font-weight:700;--font-style:italic;--font-stretch:condensed;--font-variant:small-caps;--font-feature-settings:"liga" 1;--font-kerning:normal;--font-smoothing:antialiased;--font-display:swap;--font-display-fallback:fallback;--heading-font-weight:600}',
+        '.bili-dm{--fontSize:18.5745px;--fontWeight:bold;--fontStyle:italic;--fontScale:1.2;--fontColor:#ffffff;--bpx-dmsend-info-font:var(--text2);--bpx-aux-footer-font-hover:var(--text1);--bpx-aux-content-font1:var(--text1);--custom-font:#18191c;--line-font:24px}'
+      ].join('');
       expect(extractFontOverrideCss(css)).toBe('');
+
+      // 合法駝峰字型家族變數、字型別名變數與變數內 font 簡寫仍應正常改寫
+      const validCss = '.bili-dm{--fontFamily:SimHei,sans-serif;--font-body:var(--font-sans);--shorthand-font:14px/1.5 Arial,sans-serif}';
+      const out = extractFontOverrideCss(validCss);
+      expect(out).toContain(`.bili-dm{--fontFamily:${SANS_PREPEND_STR}SimHei,sans-serif;}`);
+      expect(out).toContain(`.bili-dm{--font-body:${SANS_PREPEND_STR}var(--font-sans);}`);
+      expect(out).toContain(`.bili-dm{--shorthand-font:14px/1.5 ${SANS_PREPEND_STR}Arial,sans-serif;}`);
     });
 
     it('單趟掃描應保留 @media / @layer 巢狀、跳過 @font-face，並忽略字串與註解中的大括號', () => {
