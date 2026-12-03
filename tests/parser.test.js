@@ -139,6 +139,23 @@ describe('字型堆疊解析與前置引擎 (Font Stack Parser & Prepender)', ()
       expect(prependFontFamily('sans-serif', '.icon-search')).toBe('sans-serif');
     });
 
+    it('Polymer ApplyShim apply-shim-inherit 與 CSS Mixin / 非字型展開屬性不得被誤改', () => {
+      expect(prependFontFamily('apply-shim-inherit')).toBe('apply-shim-inherit');
+      expect(prependFontFamily('APPLY-SHIM-INHERIT')).toBe('APPLY-SHIM-INHERIT');
+
+      const polymerCss = [
+        ':root{--paper-font-subhead:{@apply --paper-font-common-base;font-size:16px;}}',
+        'paper-item{--paper-font-common-nowrap_-_white-space:nowrap;--paper-font-common-nowrap_-_text-overflow:ellipsis;--paper-font-common-expensive-kerning_-_text-rendering:optimizeLegibility;--paper-font-common-base_-_font-family:"Roboto","Noto",sans-serif;--paper-font-common-code_-_font-family:"Roboto Mono",monospace;}'
+      ].join('');
+      const out = extractFontOverrideCss(polymerCss);
+      expect(out).not.toContain('--paper-font-subhead');
+      expect(out).not.toContain('white-space');
+      expect(out).not.toContain('text-overflow');
+      expect(out).not.toContain('text-rendering');
+      expect(out).toContain(`--paper-font-common-base_-_font-family:${SANS_PREPEND_STR}"Roboto","Noto",sans-serif;`);
+      expect(out).toContain(`--paper-font-common-code_-_font-family:${MONO_PREPEND_STR}"Roboto Mono",monospace;`);
+    });
+
     it('主流中英文正文字型在圖示特徵選擇器下仍應正確識別為正文字型並前置', () => {
       const textFonts = [
         '"微軟正黑體", sans-serif',

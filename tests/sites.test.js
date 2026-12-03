@@ -615,4 +615,88 @@ describe('真實網站排版與邊界條件覆蓋測試 (Real-World Sites Covera
       expect(result).toContain('TwitterChirp');
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // 8. YouTube Music Charts (https://charts.youtube.com/)
+  // ---------------------------------------------------------------------------
+  describe('8. YouTube Music Charts (https://charts.youtube.com/)', () => {
+    it('ShadyDOM 環境下不得向合成 ShadyRoot 注入 <style> 污染 paper-item，且應正常改寫 Polymer 字型變數與按鈕字型', () => {
+      const dom = new JSDOM(`<!DOCTYPE html>
+        <html>
+          <head>
+            <style>
+              :root {
+                --yt-ref-typography-values--font-family: Roboto, Arial, sans-serif;
+                --paper-font-common-base_-_font-family: 'Roboto', 'Noto', sans-serif;
+                --paper-font-common-nowrap_-_white-space: nowrap;
+              }
+              .paper-item { display: block; background: white; width: 100%; padding: 0px 16px; }
+              paper-button.ytmc-dropdown-v2 { font-family: Roboto; }
+            </style>
+          </head>
+          <body>
+            <ytmc-dropdown-v2 class="location-picker-dropdown">
+              <paper-menu-button id="dropdown-button-container">
+                <paper-button class="style-scope ytmc-dropdown-v2">城市</paper-button>
+                <paper-listbox id="dropdown-content">
+                  <paper-item class="style-scope ytmc-dropdown-v2">城市</paper-item>
+                  <paper-item class="style-scope ytmc-dropdown-v2">地區</paper-item>
+                </paper-listbox>
+              </paper-menu-button>
+            </ytmc-dropdown-v2>
+          </body>
+        </html>`, { url: 'https://charts.youtube.com/artist/%2Fg%2F11fjxwz5q_' });
+
+      const { window } = dom;
+      const { document } = window;
+      window.ShadyDOM = {
+        force: true,
+        inUse: true,
+        isShadyRoot: (r) => Boolean(r && r._isShady)
+      };
+
+      // 模擬 ShadyDOM 將 attachShadow/shadowRoot 掛載於元件上，且 appendChild 會攤平至 Light DOM
+      const items = document.querySelectorAll('ytmc-dropdown-v2, paper-menu-button, paper-listbox, paper-item');
+      for (const el of items) {
+        const fakeRoot = {
+          nodeType: 11,
+          host: el,
+          ownerDocument: document,
+          _isShady: true,
+          appendChild(node) {
+            el.appendChild(node);
+            return node;
+          }
+        };
+        Object.defineProperty(el, 'shadowRoot', { configurable: true, get: () => fakeRoot });
+      }
+
+      const scoped = loadUserscript({
+        window,
+        document,
+        Element: window.Element,
+        HTMLElement: window.HTMLElement,
+        DocumentFragment: window.DocumentFragment,
+        MutationObserver: window.MutationObserver,
+        CSSStyleSheet: window.CSSStyleSheet,
+        CSSStyleDeclaration: window.CSSStyleDeclaration
+      });
+
+      scoped.scanAndPatchShadowRoots(document);
+
+      // 1. 嚴禁向 <paper-item> 或 <ytmc-dropdown-v2> 內攤平注入 <style>
+      expect(document.querySelectorAll('ytmc-dropdown-v2 style, paper-item style').length).toBe(0);
+
+      // 2. 主文件樣式表中之字型變數與按鈕字型應正常前置，非字型 ApplyShim 變數不得被誤改
+      const sheet = document.styleSheets[0];
+      const rootStyle = sheet.cssRules[0].style;
+      expect(rootStyle.getPropertyValue('--yt-ref-typography-values--font-family')).toContain('Google Sans');
+      expect(rootStyle.getPropertyValue('--paper-font-common-base_-_font-family')).toContain('Google Sans');
+      expect(rootStyle.getPropertyValue('--paper-font-common-nowrap_-_white-space').trim()).toBe('nowrap');
+
+      const btnRule = sheet.cssRules[2];
+      expect(btnRule.style.getPropertyValue('font-family')).toContain('Google Sans');
+      expect(btnRule.style.getPropertyValue('font-family')).toContain('Noto Sans CJK TC');
+    });
+  });
 });

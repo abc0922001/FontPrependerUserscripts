@@ -68,8 +68,8 @@
   // 具體標準正文與中文字型特徵（依網頁出現頻率排序，涵蓋常見中英文系統與 Web 字型）
   const SPECIFIC_TEXT_FONT_REGEX = /arial|helvetica|roboto|system-ui|-apple-system|blinkmacsystemfont|segoe\s*ui|noto[\s-]*sans|noto[\s-]*serif|source[\s-]*han|pingfang|microsoft\s*jhenghei|微軟正黑體|思源黑體|蘋方|微軟雅黑|heiti|apple\s*lihei|\binter\b|open[\s-]*sans|\blato\b|\bgeorgia\b|titillium[\s-]*web|proxima[\s-]*nova|ubuntu|cantarell|meiryo/i;
 
-  // CSS 保留系統關鍵字
-  const CSS_SYSTEM_KEYWORDS_REGEX = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+  // CSS 保留系統關鍵字（含 Polymer ApplyShim 繼承標記）
+  const CSS_SYSTEM_KEYWORDS_REGEX = /^(?:inherit|initial|unset|revert|revert-layer|apply-shim-inherit)$/i;
   // CSS font 簡寫系統字型與全域關鍵字（不可改寫）
   const FONT_SHORTHAND_SYSTEM_KEYWORDS_REGEX = /^(?:caption|icon|menu|message-box|small-caption|status-bar|inherit|initial|unset|revert|revert-layer)$/i;
   const FONT_PRE_SIZE_KEYWORD_REGEX = /^(?:normal|italic|oblique|small-caps|bold|bolder|lighter|ultra-condensed|extra-condensed|condensed|semi-condensed|semi-expanded|expanded|extra-expanded|ultra-expanded)$/i;
@@ -83,7 +83,7 @@
   // 非字型家族之排版或色彩自訂變數（同時涵蓋連字號、底線、駝峰與編號色彩命名，如 --fontSize、--fontWeight、--font1、--font-hover）
   const NON_FAMILY_FONT_VAR_REGEX = /(?:^|[-_a-z0-9])font[-_]?(?:size|weight|style|display|stretch|variant|feature|kerning|smoothing|scale|height|line|letter|spacing|color|colour|hover|active|focus|disabled|opacity|shadow|align|indent|decor|synthesis|optical|palette|variation|ratio|factor|width|url|src|path|\d+)/i;
   // 明顯非 font-family 的 CSS 變數值（純數字/長度/百分比、色彩值、數學/圖片函式與單一非字型關鍵字）
-  const NON_FONT_FAMILY_VAR_VALUE_REGEX = /^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ex|ch|lh|rlh|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|pt|pc|in|cm|mm|q|cap|ic|deg|rad|grad|turn|ms|s|fr)?|#[0-9a-f]{3,8}|(?:calc|clamp|min|max|rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|url|linear-gradient|radial-gradient)\([\s\S]*\)|normal|bold|bolder|lighter|italic|oblique|small-caps|none|auto|swap|block|fallback|optional|antialiased|grayscale|subpixel-antialiased|transparent|currentcolor|underline|overline|line-through|uppercase|lowercase|capitalize)$/i;
+  const NON_FONT_FAMILY_VAR_VALUE_REGEX = /^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|ex|ch|lh|rlh|vw|vh|vmin|vmax|vi|vb|svw|svh|lvw|lvh|dvw|dvh|pt|pc|in|cm|mm|q|cap|ic|deg|rad|grad|turn|ms|s|fr)?|#[0-9a-f]{3,8}|(?:calc|clamp|min|max|rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|url|linear-gradient|radial-gradient)\([\s\S]*\)|normal|bold|bolder|lighter|italic|oblique|small-caps|none|auto|swap|block|fallback|optional|antialiased|grayscale|subpixel-antialiased|transparent|currentcolor|underline|overline|line-through|uppercase|lowercase|capitalize|nowrap|pre-wrap|pre-line|break-spaces|hidden|ellipsis|optimizelegibility|optimizespeed|geometricprecision)$/i;
   // 單一 var(--ref) 參考值擷取（用於過濾 --*-font: var(--text1) 等色彩別名變數）
   const PURE_VAR_REF_REGEX = /^var\(\s*(--[\w-]+)\s*(?:,[\s\S]*)?\)$/i;
 
@@ -162,6 +162,7 @@
   ].join(', ');
 
   const BASE_CSS_TEXT = `
+:where(#${BASE_STYLE_ID}, #${EDITOR_STYLE_ID}, #${COMPUTED_STYLE_ID}), style[data-prepended-source] { display: none !important; }
 :where(html, body, :host) { font-family: ${BASE_SANS_STACK}; }
 :where(code, pre, kbd, samp, tt, var) { font-family: ${BASE_MONO_STACK}; }
 :where(h1, h2, h3, h4, h5, h6, p, blockquote, q, li, dt, dd, td, th, label, summary, details) { font-family: ${BASE_SANS_STACK}; }
@@ -306,17 +307,23 @@
   }
 
   /**
-   * 判斷 CSS 自訂屬性宣告是否為字型家族變數（排除字級、字重等非家族排版變數）
+   * 判斷 CSS 自訂屬性宣告是否為字型家族變數（排除字級、字重等非家族排版變數，並精確解析 Polymer ApplyShim `_-_` 展開變數）
    * @param {string} propName 自訂屬性名稱（含 -- 前綴）
    * @returns {boolean} 是否應前置字型
    */
   function isFontFamilyVarDecl(propName) {
-    return CSS_VAR_FONT_REGEX.test(propName) && !NON_FAMILY_FONT_VAR_REGEX.test(propName);
+    if (!CSS_VAR_FONT_REGEX.test(propName)) return false;
+    const shimIdx = propName.lastIndexOf('_-_');
+    if (shimIdx !== -1) {
+      const subProp = propName.slice(shimIdx + 3).toLowerCase();
+      return subProp === 'font-family' || subProp === 'font';
+    }
+    return !NON_FAMILY_FONT_VAR_REGEX.test(propName);
   }
 
   /**
    * 驗證並前置字型家族 CSS 自訂變數值（雙重護欄：變數名稱過濾 + 數值語意過濾）
-   * 若變數名稱非字型家族（如 --fontSize、--fontWeight、--font1）或值為長度、色彩、關鍵字、非字型別名，回傳 null
+   * 若變數名稱非字型家族（如 --fontSize、--fontWeight、--font1）或值為長度、色彩、關鍵字、非字型別名或 Polymer Mixin 區塊，回傳 null
    * @param {string} propName 自訂屬性名稱（含 -- 前綴）
    * @param {string} rawVal 原始變數值
    * @returns {string|null} 前置後之新值，無需改寫或應跳過時回傳 null
@@ -326,6 +333,8 @@
     const trimmed = rawVal.trim();
     if (
       !trimmed ||
+      trimmed.charCodeAt(0) === 123 ||
+      trimmed.indexOf(';') !== -1 ||
       CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed) ||
       NON_FONT_FAMILY_VAR_VALUE_REGEX.test(trimmed) ||
       isIconFont(propName, trimmed)
@@ -491,7 +500,7 @@
       }
     }
 
-    if (trimmed.length <= 12 && CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed)) {
+    if (trimmed.length <= 18 && CSS_SYSTEM_KEYWORDS_REGEX.test(trimmed)) {
       if (!hasEdgeSpace) {
         setBoundedCache(targetCache, MAX_CACHE_SIZE, trimmed, fontFamily);
       }
@@ -1016,6 +1025,7 @@
     const parent = targetRoot.head || targetRoot.documentElement || targetRoot;
     if (!parent || !parent.appendChild) return;
 
+    const ownerDoc = targetRoot.nodeType === 9 ? targetRoot : (targetRoot.ownerDocument || document);
     const styleDefs = [
       [BASE_STYLE_ID, BASE_CSS_TEXT],
       [EDITOR_STYLE_ID, EDITOR_CSS_TEXT]
@@ -1023,7 +1033,7 @@
     for (let i = 0; i < styleDefs.length; i++) {
       const [id, cssText] = styleDefs[i];
       if (parent.querySelector && parent.querySelector(`#${id}`)) continue;
-      const styleEl = document.createElement('style');
+      const styleEl = ownerDoc.createElement('style');
       styleEl.id = id;
       styleEl.textContent = cssText;
       try {
@@ -2016,11 +2026,43 @@
   }
 
   /**
+   * 判斷目標節點所屬視窗是否啟用 ShadyDOM 合成 Shadow DOM Polyfill
+   * 啟用時所有元件節點與樣式表皆位於主 Document Light DOM，無獨立 Shadow 邊界
+   * @param {Document|Element|ShadowRoot|null} root 目標節點
+   * @returns {boolean}
+   */
+  function isShadyDomActive(root) {
+    const ownerDoc = root && (root.nodeType === 9 ? root : root.ownerDocument || (root.host && root.host.ownerDocument));
+    const win = (ownerDoc && ownerDoc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    return Boolean(win && win.ShadyDOM && win.ShadyDOM.inUse);
+  }
+
+  /**
+   * 判斷是否為真實 ShadowRoot（排除 Polymer / webcomponents-sd.js 之 ShadyRoot 等合成物件）
+   * 避免對無獨立邊界之 ShadyRoot 降級注入 <style> 而被攤平至元件 Light DOM 破壞版面
+   * @param {*} root 待檢驗之 shadowRoot 物件
+   * @returns {boolean}
+   */
+  function isNativeShadowRoot(root) {
+    if (!root || typeof root !== 'object' || root.nodeType !== 11 || !root.host) {
+      return false;
+    }
+    const ownerDoc = root.ownerDocument || root.host.ownerDocument;
+    const win = (ownerDoc && ownerDoc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    const shady = win && win.ShadyDOM;
+    if (shady && (typeof shady.isShadyRoot === 'function' ? shady.isShadyRoot(root) : Boolean(shady.inUse))) {
+      return false;
+    }
+    const DocFrag = (win && win.DocumentFragment) || (typeof DocumentFragment === 'function' ? DocumentFragment : null);
+    return !DocFrag || root instanceof DocFrag;
+  }
+
+  /**
    * 處理單一 ShadowRoot（注入基礎樣式、掃描既有樣式表與行內樣式，並掛載監聽器）
    * @param {ShadowRoot} shadowRoot 目標 ShadowRoot 節點
    */
   function processShadowRoot(shadowRoot) {
-    if (!shadowRoot || processedShadowRoots.has(shadowRoot)) return;
+    if (!isNativeShadowRoot(shadowRoot) || processedShadowRoots.has(shadowRoot)) return;
     processedShadowRoots.add(shadowRoot);
     try {
       injectBaseStyles(shadowRoot);
@@ -2038,7 +2080,7 @@
    * @param {Document|Element|ShadowRoot} root 目標根節點
    */
   function scanAndPatchShadowRoots(root = document) {
-    if (!root) return;
+    if (!root || isShadyDomActive(root)) return;
     if (root.shadowRoot) {
       processShadowRoot(root.shadowRoot);
     }
@@ -2720,6 +2762,7 @@
       scheduleIdleComputedStylePatch,
       getHasCorsSheets: () => hasCorsSheets,
       hookShadowDOM,
+      isNativeShadowRoot,
       processShadowRoot,
       scanAndPatchShadowRoots,
       hookCSSPrototypes,

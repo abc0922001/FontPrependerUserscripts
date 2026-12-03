@@ -1409,4 +1409,56 @@ describe('DOM / CSSOM 與特例整合測試', () => {
     expect(adoptedRules.some((r) => r.includes('Titillium Web') && r.includes('!important'))).toBe(true);
     expect(adoptedRules.some((r) => r.includes('Intel One Mono') && r.includes('Consolas') && r.includes('!important'))).toBe(true);
   });
+
+  it('34. ShadyDOM 合成 ShadyRoot 不得注入降級 <style>，且真實 ShadowRoot 仍維持正常穿透注入', () => {
+    const { window, document, exports } = createEnvironment(
+      '<!DOCTYPE html><html><head></head><body><paper-item id="shady-item">選項</paper-item><div id="native-host"></div></body></html>',
+      (win, doc) => {
+        Object.defineProperty(doc, 'readyState', { configurable: true, get: () => 'complete' });
+        win.ShadyDOM = {
+          inUse: true,
+          isShadyRoot: (r) => Boolean(r && r._isShady)
+        };
+      }
+    );
+
+    const item = document.getElementById('shady-item');
+    const appendedNodes = [];
+    const fakeShadyRoot = {
+      nodeType: 11,
+      host: item,
+      ownerDocument: document,
+      _isShady: true,
+      appendChild(node) {
+        appendedNodes.push(node);
+        item.appendChild(node);
+        return node;
+      }
+    };
+    Object.defineProperty(item, 'shadowRoot', { configurable: true, get: () => fakeShadyRoot });
+
+    expect(exports.isNativeShadowRoot(fakeShadyRoot)).toBe(false);
+    exports.processShadowRoot(fakeShadyRoot);
+    exports.scanAndPatchShadowRoots(document);
+
+    expect(appendedNodes.length).toBe(0);
+    expect(item.querySelector('#font-prepender-base-style')).toBeNull();
+
+    // 關閉 ShadyDOM 並驗證非 DocumentFragment 之合成物件仍被攔截，而真實 ShadowRoot 正常注入
+    window.ShadyDOM = undefined;
+    const nonFragRoot = {
+      nodeType: 11,
+      host: item,
+      ownerDocument: document,
+      appendChild: vi.fn()
+    };
+    expect(exports.isNativeShadowRoot(nonFragRoot)).toBe(false);
+    exports.processShadowRoot(nonFragRoot);
+    expect(nonFragRoot.appendChild).not.toHaveBeenCalled();
+
+    const nativeHost = document.getElementById('native-host');
+    const nativeShadow = nativeHost.attachShadow({ mode: 'open' });
+    expect(exports.isNativeShadowRoot(nativeShadow)).toBe(true);
+    expect(nativeShadow.querySelector('#font-prepender-base-style')).not.toBeNull();
+  });
 });
